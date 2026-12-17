@@ -44,6 +44,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+      - name: Annotate failed build log
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/comments" \
+            -f body="$(cat build.log)" >/dev/null || true
+
       - name: Stage release assets
         shell: bash
         run: |
