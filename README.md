@@ -17,12 +17,78 @@ extraction. The PSP binary adds the paginated NPS/library browser, search
 keyboard, region and sort controls, a background multi-item download queue and
 resumable HTTP Range transfers.
 
+## Installing
+
+Prebuilt release EBOOTs are published on the
+[GitHub Releases page](https://github.com/Uinelj/pspkgj/releases). The first
+release is `v0.1` (`pkgp-v0.1.EBOOT.PBP` plus `sha256sums.txt`).
+
+Requirements:
+
+- A PSP with custom firmware that provides ARK-4's `SystemCtrlForUser` API for
+  launching ISOs. pkgp is unsigned homebrew, so it must be launched from a
+  CFW/HEN environment; see [Firmware requirements](#firmware-requirements).
+- A Memory Stick (`ms0:`) or PSP Go internal storage (`ef0:`).
+- A USB cable or Memory Stick reader to copy files over.
+- For NPS downloads, a Wi-Fi network already configured in the PSP's Network
+  Settings.
+
+Install steps:
+
+1. Download `pkgp-<version>.EBOOT.PBP` and `sha256sums.txt` from the release.
+   Optionally verify the checksum:
+
+   ```sh
+   shasum -a 256 pkgp-v0.1.EBOOT.PBP
+   ```
+
+   On Linux use `sha256sum` instead of `shasum -a 256`.
+
+2. Connect the PSP to your computer over USB and enable **USB Connection**
+   from the PSP XMB, or mount the Memory Stick with a card reader. On macOS
+   the mounted card usually appears as `/Volumes/PSP`.
+
+3. Create the homebrew folder and copy the release EBOOT **renamed to
+   `EBOOT.PBP`**:
+
+   - PSP Memory Stick: `ms0:/PSP/GAME/pkgp/EBOOT.PBP`
+   - PSP Go internal storage: `ef0:/PSP/GAME/pkgp/EBOOT.PBP`
+
+   For example, with a mounted Memory Stick:
+
+   ```sh
+   mkdir -p /Volumes/PSP/PSP/GAME/pkgp
+   cp pkgp-v0.1.EBOOT.PBP /Volumes/PSP/PSP/GAME/pkgp/EBOOT.PBP
+   ```
+
+   The folder name `pkgp` and the file name `EBOOT.PBP` are required for the
+   PSP XMB to show the homebrew.
+
+4. Safely eject/unmount the PSP, then launch **Game → Memory Stick → pkgp**
+   (on a PSP Go it appears under **System Storage**).
+
+5. Optional content can be added before or after first launch:
+
+   - Local ISO/CSO/IMG images: `ms0:/ISO/` or `ef0:/ISO/` (subfolders up to four
+     levels deep).
+   - NoPayStation index: `ms0:/PSP/GAME/pkgp/PSP_GAMES.tsv` (or `ef0:` on a PSP
+     Go).
+   - Icons: `ms0:/PSP/GAME/pkgp/icons/<TITLEID>.png` or `.thumb`, locally
+     extracted `ICON0.PNG` from ISOs, or an optional `icons.txt` HTTP icon pack
+     URL.
+
+   After adding ISOs or updating `PSP_GAMES.tsv`, press **Triangle** in pkgp to
+   rescan.
+
+The `SystemCtrlForUser` launch path targets ARK-4, mirrors ARK-4's `arkMenu`
+sequence, and still has real-hardware validation caveats documented below.
+
 ## Building
 
 Requirements:
 
 - A Rust nightly toolchain with the `rust-src` component (`rust-toolchain.toml`
-  pins `nightly`).
+  pins `nightly-2026-10-01`).
 - [`cargo-psp`](https://github.com/overdrivenpotato/rust-psp):
   `cargo install cargo-psp`.
 
