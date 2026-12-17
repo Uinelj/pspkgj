@@ -18,6 +18,13 @@ use pkgp::download::{self, ResumePlan};
 use crate::sysio::{self, File};
 
 const CHUNK_SIZE: usize = 32 * 1024;
+// PPSSPP's sceHttp HLE buffers a whole response in memory and refuses bodies
+// over 64 MiB. If a large open-ended transfer comes back empty, retry it as
+// bounded Range requests (each well under that cap). Real PSP hardware keeps
+// using the normal streaming path.
+const RANGE_FALLBACK_THRESHOLD: u64 = 48 * 1024 * 1024;
+const RANGE_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+const RANGE_READ_SIZE: usize = 256 * 1024;
 const URL_BUF_LEN: usize = 2048;
 const WIFI_TIMEOUT_US: i64 = 20_000_000;
 const WIFI_POLL_US: u32 = 50_000;
@@ -63,6 +70,8 @@ pub enum Error {
         expected: u64,
         received: u64,
     },
+    /// The server answered a bounded Range request with the full body.
+    RangeNotSupported,
     /// A zero-length PKG was received when the catalog had no size.
     Empty,
     Canceled,
@@ -98,6 +107,9 @@ impl fmt::Display for Error {
             }
             Error::Incomplete { expected, received } => {
                 write!(f, "Download stopped at {received} of {expected} bytes")
+            }
+            Error::RangeNotSupported => {
+                f.write_str("Server ignored Range request needed for large downloads")
             }
             Error::Empty => f.write_str("Server sent an empty response"),
             Error::Canceled => f.write_str("Download canceled"),
@@ -326,9 +338,40 @@ impl HttpClient {
 
     /// Downloads `url` to `path`, resuming a partial file when possible.
     ///
+    /// Large transfers first try the normal streaming request. If an HTTP HLE
+    /// (PPSSPP) returns an empty body because its 64 MiB response buffer cannot
+    /// hold the whole file, the download transparently falls back to bounded
+    /// Range requests so it still streams to disk in chunks.
+    ///
     /// `on_progress` receives `(bytes_on_disk, expected_total)` and returns
     /// `false` to cancel. `should_cancel` is polled while waiting for Wi-Fi.
     pub fn download_to_file(
+        &self,
+        url: &str,
+        path: &str,
+        expected_size: u64,
+        on_progress: &mut dyn FnMut(u64, u64) -> bool,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Error> {
+        let existing = if sysio::exists(path) {
+            sysio::file_size(path).ok_or(Error::Io)?
+        } else {
+            0
+        };
+        match self.download_streaming(url, path, expected_size, on_progress, should_cancel) {
+            Err(Error::Incomplete { expected, received })
+                if expected_size > RANGE_FALLBACK_THRESHOLD && received <= existing =>
+            {
+                if should_cancel() {
+                    return Err(Error::Canceled);
+                }
+                self.download_in_ranges(url, path, expected, on_progress, should_cancel)
+            }
+            other => other,
+        }
+    }
+
+    fn download_streaming(
         &self,
         url: &str,
         path: &str,
@@ -480,6 +523,169 @@ impl HttpClient {
             let _ = sysio::remove(path);
             return Err(Error::Empty);
         }
+        Ok(())
+    }
+
+    /// Continues a large download using bounded `Range: bytes=a-b` requests.
+    /// Each response is at most `RANGE_CHUNK_SIZE`, keeping it below the HTTP
+    /// response buffer used by PPSSPP and writing bytes directly to disk.
+    fn download_in_ranges(
+        &self,
+        url: &str,
+        path: &str,
+        expected_size: u64,
+        on_progress: &mut dyn FnMut(u64, u64) -> bool,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Error> {
+        if expected_size == 0 {
+            return Err(Error::Incomplete {
+                expected: expected_size,
+                received: 0,
+            });
+        }
+        if !url.starts_with("http://") {
+            return Err(Error::UnsupportedUrl);
+        }
+        let mut url_buf = [0u8; URL_BUF_LEN];
+        let Some(url_ptr) = write_c_buf(url, &mut url_buf) else {
+            return Err(Error::UrlTooLong);
+        };
+
+        let existing = if sysio::exists(path) {
+            sysio::file_size(path).ok_or(Error::Io)?
+        } else {
+            0
+        };
+        let mut offset = match download::plan_resume(existing, expected_size) {
+            ResumePlan::Complete => {
+                return if on_progress(expected_size, expected_size) {
+                    Ok(())
+                } else {
+                    Err(Error::Canceled)
+                };
+            }
+            ResumePlan::Resume(offset) => offset,
+            ResumePlan::Start | ResumePlan::Restart => 0,
+        };
+
+        self.wait_online(should_cancel)?;
+        if should_cancel() {
+            return Err(Error::Canceled);
+        }
+        if !on_progress(offset, expected_size) {
+            return Err(Error::Canceled);
+        }
+
+        let mut file = if offset > 0 {
+            File::append(path).ok_or(Error::Io)?
+        } else {
+            File::create(path).ok_or(Error::Io)?
+        };
+        let mut buf = vec![0u8; RANGE_READ_SIZE];
+
+        while offset < expected_size {
+            if should_cancel() {
+                return Err(Error::Canceled);
+            }
+            let chunk_end = offset
+                .saturating_add(RANGE_CHUNK_SIZE - 1)
+                .min(expected_size - 1);
+            let chunk_len = chunk_end - offset + 1;
+            let range = format!("bytes={offset}-{chunk_end}");
+
+            let connection =
+                unsafe { sys::sceHttpCreateConnectionWithURL(self.template, url_ptr, 0) };
+            if connection < 0 {
+                return Err(Error::Connection(connection));
+            }
+            let _connection_guard = ConnectionGuard(connection);
+            let request = unsafe {
+                sys::sceHttpCreateRequestWithURL(connection, sys::HttpMethod::Get, url_ptr, 0)
+            };
+            if request < 0 {
+                return Err(Error::Request(request));
+            }
+            let _request_guard = RequestGuard(request);
+
+            let mut range_buf = [0u8; 64];
+            let Some(range_ptr) = write_c_buf(&range, &mut range_buf) else {
+                return Err(Error::UrlTooLong);
+            };
+            let mut name_buf = *b"Range\0";
+            let code =
+                unsafe { sys::sceHttpAddExtraHeader(request, name_buf.as_mut_ptr(), range_ptr, 0) };
+            if code < 0 {
+                return Err(Error::RangeHeader(code));
+            }
+            let code = unsafe { sys::sceHttpSendRequest(request, core::ptr::null_mut(), 0) };
+            if code < 0 {
+                return Err(Error::Send(code));
+            }
+            let mut status = 0i32;
+            let code = unsafe { sys::sceHttpGetStatusCode(request, &mut status) };
+            if code < 0 {
+                return Err(Error::StatusQuery(code));
+            }
+            if status == 200 {
+                return Err(Error::RangeNotSupported);
+            }
+            if status != 206 {
+                return Err(Error::BadStatus(status));
+            }
+
+            let mut chunk_received = 0u64;
+            loop {
+                if should_cancel() {
+                    unsafe {
+                        sys::sceHttpAbortRequest(request);
+                    }
+                    return Err(Error::Canceled);
+                }
+                let read = unsafe {
+                    sys::sceHttpReadData(
+                        request,
+                        buf.as_mut_ptr() as *mut c_void,
+                        RANGE_READ_SIZE as u32,
+                    )
+                };
+                if read < 0 {
+                    return Err(Error::Read(read));
+                }
+                if read == 0 {
+                    break;
+                }
+                let read = read as u64;
+                if chunk_received.saturating_add(read) > chunk_len {
+                    unsafe {
+                        sys::sceHttpAbortRequest(request);
+                    }
+                    return Err(Error::SizeMismatch {
+                        expected: expected_size,
+                        actual: offset.saturating_add(chunk_received).saturating_add(read),
+                    });
+                }
+                if !file.write_all(&buf[..read as usize]) {
+                    return Err(Error::Io);
+                }
+                chunk_received += read;
+                offset += read;
+                if !on_progress(offset, expected_size) {
+                    unsafe {
+                        sys::sceHttpAbortRequest(request);
+                    }
+                    return Err(Error::Canceled);
+                }
+            }
+
+            if chunk_received != chunk_len {
+                return Err(Error::Incomplete {
+                    expected: expected_size,
+                    received: offset,
+                });
+            }
+        }
+
+        drop(file);
         Ok(())
     }
 }

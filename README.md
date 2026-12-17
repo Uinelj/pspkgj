@@ -473,11 +473,25 @@ Smoke tests with the release build covered:
   Range/resume handling, HTTP error handling, unknown-metadata fallback and
   the live NoPayStation catalog (2,463 lines, ~650 KB; 1,821 downloadable
   entries) with Japanese `jpn0.pgf` glyphs.
+- Large-download fallback for PPSSPP's HLE HTTP cap: a real catalog package
+  over 64 MiB (`UCES00302`, 694 MB) streamed past 75 MB with progress and
+  bounded 8 MiB Range requests in PPSSPP software rendering (canceled after
+  crossing the old cap). Previously that HLE path failed immediately with
+  `Download stopped at 0 of 694266912 bytes`.
 - A real free demo from that catalog (`NPHG00061`, 14.8 MB) downloaded from
   Sony's CDN, unpacked to a 132,874,240-byte ISO whose SHA-256 matches
   reference `pkg2zip`. Older demo PKGs omit metadata entry 13; their item
   table defaults to offset 0. PBP-only demos (such as `NPHG00005`) contain no
   `NPUMDIMG` PSAR and cannot be repackaged into an ISO.
+
+PPSSPP 2.0's HTTP HLE buffers each response in memory and refuses bodies over
+64 MiB. For large catalog packages, `pkgp` first tries the normal streaming
+request; if that returns an empty body (the HLE cap), it transparently retries
+with bounded `Range: bytes=start-end` requests of 8 MiB and appends each chunk
+to the partial `.pkg.part` file. This is why large titles such as `UCES00302`
+and Ape Quest Prologue can now download in PPSSPP instead of stopping at byte
+zero. Real PSP hardware uses the normal streaming path, and any interrupted
+chunked download remains resumable from the bytes already on disk.
 
 PPSSPP's HLE OSK overlay was verified with the Vulkan backend; the software
 renderer used for fast animation tests did not display the PPGe textured OSK
@@ -491,9 +505,10 @@ VSH), PPSSPP 2.0 routes the passed image path to `sceKernelLoadExec`, which
 tries to parse the ISO as an executable and stops with an HLE failure. The
 launch call chain reaches that point; real ISO launch, real `SystemCtrlForUser`
 imports, real Wi-Fi/APCTL timing and background-thread performance still need
-ARK-4 hardware testing. PPSSPP's HLE HTTP stack may not deliver response data
-incrementally in the same way as hardware, so fine-grained streaming progress
-during the network phase is best verified on a real PSP.
+ARK-4 hardware testing. PPSSPP's HLE HTTP stack implements `sceHttpReadData` by buffering a complete
+response and does not deliver bytes incrementally like hardware; the bounded
+Range fallback works around its 64 MiB body limit, but fine-grained streaming
+progress for a single response is best verified on a real PSP.
 
 ## Layout
 
