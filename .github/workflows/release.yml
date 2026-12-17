@@ -29,7 +29,20 @@ jobs:
         run: cargo host-test
 
       - name: Build release EBOOT
-        run: cargo psp --release
+        shell: bash
+        run: |
+          set -o pipefail
+          rustc -vV | tee build.log
+          cargo psp --release 2>&1 | tee -a build.log
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: Stage release assets
         shell: bash
