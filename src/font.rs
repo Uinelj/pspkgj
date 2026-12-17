@@ -329,11 +329,15 @@ impl Drop for Font {
     }
 }
 
-fn blend(dst: u32, fg: u32, alpha: u8) -> u32 {
+fn div255(x: u32) -> u32 {
+    (x + 1 + (x >> 8)) >> 8
+}
+
+pub(crate) fn blend(dst: u32, fg: u32, alpha: u8) -> u32 {
     let a = alpha as u32;
     let inv = 255 - a;
-    let r = (((fg & 0xFF) * a + (dst & 0xFF) * inv) / 255) & 0xFF;
-    let g = ((((fg >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv) / 255) & 0xFF;
-    let b = ((((fg >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv) / 255) & 0xFF;
+    let r = div255((fg & 0xFF) * a + (dst & 0xFF) * inv) & 0xFF;
+    let g = div255(((fg >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv) & 0xFF;
+    let b = div255(((fg >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv) & 0xFF;
     r | (g << 8) | (b << 16)
 }

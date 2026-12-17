@@ -47,6 +47,19 @@ show the same warnings with this toolchain.
 
 ## Usage
 
+### Interface
+
+The library screen uses an XMB-inspired blue wave background with a compact
+top bar (logo, ISO/NPS counts), a translucent list card, colored region badges
+(local ISOs vs NPS entries), a gradient selection bar, a scrollbar, and a
+footer showing the selected title's details plus colored PSP button glyphs.
+Progress, launching and error screens use centered translucent cards over the
+same background.
+
+The screen is redrawn only when input or state changes (progress cards redraw
+at a throttled interval), which keeps the UI stable in PPSSPP's software
+renderer and avoids unnecessary work on the PSP.
+
 Put `.iso` images in `ms0:/ISO` (or `ef0:/ISO`); subdirectories are scanned up
 to four levels deep. Start **pkgp** from the PSP's Game menu.
 
@@ -174,6 +187,12 @@ PPSSPPSDL --windowed --graphics=software \
   /path/to/memstick/PSP/GAME/pkgp/EBOOT.PBP
 ```
 
+If a PSP 6.61 firmware is installed in the NAND, PPSSPP 2.0 tries to run
+`sceFont` from the firmware/fonts instead of its HLE. Since pkgp imports
+`sceLibFont` directly and does not ship `libfont.prx`, pass `--force-hle=1`
+to keep PPSSPP's HLE font (or use a NAND without firmware fonts); otherwise
+pkgp falls back to its 8×8 ASCII bitmap font.
+
 Smoke tests with the release build covered:
 
 - Combined local ISO + NPS list, headers/counts, selection and footer details.
@@ -218,9 +237,9 @@ verified on a real PSP.
   `EBOOT.PBP`/PSAR → ISO extraction.
 - `src/main.rs`, `src/app.rs`, `src/ui.rs`, `src/font.rs`, `src/sysio.rs`,
   `src/systemctrl.rs`, `src/http.rs` — PSP entry point, launcher state machine,
-  framebuffer UI, firmware PGF text renderer with glyph cache and ASCII
-  fallback, file I/O wrappers, `SystemCtrlForUser` imports and the PSP HTTP
-  Range client.
+  framebuffer UI with procedural background/rounded cards/button glyphs,
+  firmware PGF text renderer with glyph cache and ASCII fallback, file I/O
+  wrappers, `SystemCtrlForUser` imports and the PSP HTTP Range client.
 - `tests/real_iso.rs` — host integration test using a formatted ISO image.
 
 ## Roadmap

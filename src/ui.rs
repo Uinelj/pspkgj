@@ -1,10 +1,12 @@
 //! A tiny 32-bit framebuffer renderer used by the launcher UI.
 
+use alloc::vec;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use psp::sys;
 
-use crate::font::Font;
+use crate::font::{Font, blend};
 
 pub const WIDTH: usize = 480;
 pub const HEIGHT: usize = 272;
@@ -18,24 +20,149 @@ const FONT: &[u8; 1024] = include_bytes!("../assets/font8x8_basic.bin");
 const FONT_WIDTH: usize = 8;
 const FONT_HEIGHT: usize = 8;
 
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-pub const COLOR_BG: u32 = rgb(16, 20, 32);
+pub const COLOR_BG: u32 = rgb(6, 14, 30);
 pub const COLOR_HEADER: u32 = rgb(32, 56, 100);
-pub const COLOR_FOOTER: u32 = rgb(24, 30, 46);
-pub const COLOR_TEXT: u32 = rgb(236, 240, 248);
-pub const COLOR_DIM: u32 = rgb(140, 150, 170);
-pub const COLOR_ACCENT: u32 = rgb(120, 200, 255);
-pub const COLOR_SELECTED_BG: u32 = rgb(52, 110, 190);
+pub const COLOR_FOOTER: u32 = rgb(8, 16, 34);
+pub const COLOR_TEXT: u32 = rgb(240, 244, 252);
+pub const COLOR_DIM: u32 = rgb(146, 166, 196);
+pub const COLOR_ACCENT: u32 = rgb(108, 204, 255);
+pub const COLOR_SELECTED_BG: u32 = rgb(42, 112, 206);
+pub const COLOR_SELECTED_BG_DARK: u32 = rgb(27, 76, 158);
 pub const COLOR_SELECTED_TEXT: u32 = rgb(255, 255, 255);
-pub const COLOR_WARN: u32 = rgb(255, 210, 120);
-pub const COLOR_ERROR_BG: u32 = rgb(64, 18, 24);
+pub const COLOR_WARN: u32 = rgb(255, 208, 118);
+pub const COLOR_ERROR_BG: u32 = rgb(66, 18, 28);
+pub const COLOR_LOCAL: u32 = rgb(92, 224, 190);
+pub const COLOR_NPS: u32 = rgb(126, 174, 255);
+pub const COLOR_PANEL: u32 = rgb(8, 18, 38);
+pub const COLOR_PANEL_BORDER: u32 = rgb(48, 86, 138);
+
+const BUTTON_CROSS: u32 = rgb(92, 170, 255);
+const BUTTON_CIRCLE: u32 = rgb(255, 112, 118);
+const BUTTON_TRIANGLE: u32 = rgb(112, 224, 150);
+const BUTTON_SQUARE: u32 = rgb(255, 140, 206);
+const BUTTON_DPAD: u32 = rgb(190, 204, 226);
+
+#[derive(Clone, Copy)]
+pub enum ButtonIcon {
+    Cross,
+    Circle,
+    Triangle,
+    Square,
+    Dpad,
+}
+
+const fn lerp_color(a: u32, b: u32, t: u32, den: u32) -> u32 {
+    let inv = den - t;
+    let r = (((a & 0xFF) * inv + (b & 0xFF) * t) / den) & 0xFF;
+    let g = ((((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * t) / den) & 0xFF;
+    let bl = ((((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * t) / den) & 0xFF;
+    r | (g << 8) | (bl << 16)
+}
+
+/// Smooth parabolic approximation of sin(2*pi*turns/1024), scaled to -256..256.
+fn sin_q(turns: i32) -> i32 {
+    let t = turns.rem_euclid(1024);
+    let (sign, t) = if t > 512 { (-1, t - 512) } else { (1, t) };
+    sign * (t * (512 - t) / 256)
+}
+
+fn isqrt(n: usize) -> usize {
+    let mut root = 0;
+    while (root + 1) * (root + 1) <= n {
+        root += 1;
+    }
+    root
+}
+
+fn rounded_inset(row: usize, height: usize, radius: usize) -> usize {
+    if radius == 0 || height == 0 {
+        return 0;
+    }
+    let bottom = height - 1 - row;
+    let distance = row.min(bottom);
+    if distance >= radius {
+        0
+    } else {
+        let y = radius - distance;
+        radius - isqrt(radius * radius - y * y)
+    }
+}
+
+/// Soft blue wave wallpaper behind the whole UI, generated once at startup so
+/// redrawing screens only needs a fast memory copy.
+fn build_background() -> Vec<u32> {
+    let mut pixels = vec![0u32; WIDTH * HEIGHT];
+    let top = rgb(8, 24, 54);
+    let middle = rgb(5, 15, 36);
+    let bottom = rgb(2, 7, 18);
+
+    for y in 0..HEIGHT {
+        let base = if y < 148 {
+            lerp_color(top, middle, y as u32, 148)
+        } else {
+            lerp_color(middle, bottom, (y - 148) as u32, (HEIGHT - 148) as u32)
+        };
+        for x in 0..WIDTH {
+            let mut color = base;
+            let xi = x as i32;
+            let yi = y as i32;
+
+            // Soft glow in the upper right.
+            let dx = xi - 410;
+            let dy = yi - 18;
+            let glow = dx * dx + dy * dy;
+            if glow < 46000 {
+                let alpha = ((46000 - glow) * 42 / 46000) as u8;
+                color = blend(color, rgb(30, 98, 190), alpha);
+            }
+
+            // Broad warm-blue ribbon sweeping across the lower left.
+            let cy = 178 + xi * 22 / 100 + sin_q(xi * 1024 / 430 + 130) * 36 / 256;
+            let dist = (yi - cy).abs();
+            if dist < 82 {
+                let k = (82 - dist) as u32;
+                let alpha = (k * k * 138 / (82 * 82)) as u8;
+                color = blend(color, rgb(18, 88, 184), alpha);
+                if dist < 3 {
+                    color = blend(color, rgb(84, 182, 255), ((3 - dist) * 12) as u8);
+                }
+            }
+
+            // Thinner cyan ribbon above it.
+            let cy = 112 - xi * 12 / 100 + sin_q(xi * 1024 / 310 + 370) * 28 / 256;
+            let dist = (yi - cy).abs();
+            if dist < 56 {
+                let k = (56 - dist) as u32;
+                let alpha = (k * k * 92 / (56 * 56)) as u8;
+                color = blend(color, rgb(26, 128, 218), alpha);
+                if dist < 2 {
+                    color = blend(color, rgb(116, 208, 255), ((2 - dist) * 14) as u8);
+                }
+            }
+
+            // Low, darker ribbon for depth.
+            let cy = 238 + xi * 7 / 100 + sin_q(xi * 1024 / 250 + 590) * 18 / 256;
+            let dist = (yi - cy).abs();
+            if dist < 34 {
+                let k = (34 - dist) as u32;
+                let alpha = (k * k * 72 / (34 * 34)) as u8;
+                color = blend(color, rgb(30, 74, 158), alpha);
+            }
+
+            pixels[y * WIDTH + x] = color;
+        }
+    }
+    pixels
+}
 
 /// The display framebuffer.
 pub struct Screen {
     fb: *mut u32,
+    background: Vec<u32>,
     font: RefCell<Option<Font>>,
 }
 
@@ -56,7 +183,18 @@ impl Screen {
             );
             Screen {
                 fb,
+                background: build_background(),
                 font: RefCell::new(Font::new()),
+            }
+        }
+    }
+
+    pub fn draw_background(&self) {
+        for y in 0..HEIGHT {
+            let dst = unsafe { self.fb.add(y * STRIDE) };
+            let src = &self.background[y * WIDTH..(y + 1) * WIDTH];
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), dst, WIDTH);
             }
         }
     }
@@ -79,6 +217,209 @@ impl Screen {
                 unsafe { *row.add(px) = color };
             }
         }
+    }
+
+    pub fn fill_rect_alpha(
+        &self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        color: u32,
+        alpha: u8,
+    ) {
+        let x_end = x.saturating_add(width).min(WIDTH);
+        let y_end = y.saturating_add(height).min(HEIGHT);
+        for py in y..y_end {
+            let row = unsafe { self.fb.add(py * STRIDE) };
+            for px in x..x_end {
+                unsafe {
+                    let dest = &mut *row.add(px);
+                    *dest = blend(*dest, color, alpha);
+                }
+            }
+        }
+    }
+
+    pub fn fill_circle(&self, cx: i32, cy: i32, radius: i32, color: u32) {
+        if radius <= 0 {
+            return;
+        }
+        let r2 = radius * radius;
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx * dx + dy * dy <= r2 {
+                    self.put_pixel(cx + dx, cy + dy, color);
+                }
+            }
+        }
+    }
+
+    pub fn fill_rounded_rect(
+        &self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        radius: usize,
+        color: u32,
+    ) {
+        for row in 0..height {
+            let inset = rounded_inset(row, height, radius);
+            if width > inset * 2 {
+                self.fill_rect(x + inset, y + row, width - inset * 2, 1, color);
+            }
+        }
+    }
+
+    pub fn fill_rounded_rect_alpha(
+        &self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        radius: usize,
+        color: u32,
+        alpha: u8,
+    ) {
+        for row in 0..height {
+            let inset = rounded_inset(row, height, radius);
+            if width > inset * 2 {
+                self.fill_rect_alpha(x + inset, y + row, width - inset * 2, 1, color, alpha);
+            }
+        }
+    }
+
+    pub fn fill_rounded_rect_gradient(
+        &self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        radius: usize,
+        left: u32,
+        right: u32,
+    ) {
+        for row in 0..height {
+            let inset = rounded_inset(row, height, radius);
+            if width <= inset * 2 {
+                continue;
+            }
+            let start = x + inset;
+            let span = width - inset * 2;
+            let row_ptr = unsafe { self.fb.add((y + row) * STRIDE) };
+            for i in 0..span {
+                let px = start + i;
+                if px >= WIDTH {
+                    break;
+                }
+                let t = if span <= 1 {
+                    0
+                } else {
+                    (i as u32 * 1024) / (span as u32 - 1)
+                };
+                let t = t.min(1024);
+                let inv = 1024 - t;
+                let r = (((left & 0xFF) * inv + (right & 0xFF) * t) >> 10) & 0xFF;
+                let g = ((((left >> 8) & 0xFF) * inv + ((right >> 8) & 0xFF) * t) >> 10) & 0xFF;
+                let b = ((((left >> 16) & 0xFF) * inv + ((right >> 16) & 0xFF) * t) >> 10) & 0xFF;
+                let color = r | (g << 8) | (b << 16);
+                unsafe {
+                    *row_ptr.add(px) = color;
+                }
+            }
+        }
+    }
+
+    fn put_pixel(&self, x: i32, y: i32, color: u32) {
+        if x < 0 || y < 0 || x >= WIDTH as i32 || y >= HEIGHT as i32 {
+            return;
+        }
+        let row = unsafe { self.fb.add(y as usize * STRIDE) };
+        unsafe {
+            *row.add(x as usize) = color;
+        }
+    }
+
+    fn draw_line(&self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut x = x0;
+        let mut y = y0;
+        loop {
+            self.put_pixel(x, y, color);
+            self.put_pixel(x + 1, y, color);
+            self.put_pixel(x, y + 1, color);
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
+    fn draw_button_icon(&self, x: usize, y: usize, icon: ButtonIcon) {
+        let x = x as i32;
+        let y = y as i32;
+        match icon {
+            ButtonIcon::Cross => {
+                for i in 0..10 {
+                    self.put_pixel(x + 1 + i, y + 1 + i, BUTTON_CROSS);
+                    self.put_pixel(x + 2 + i, y + 1 + i, BUTTON_CROSS);
+                    self.put_pixel(x + 10 - i, y + 1 + i, BUTTON_CROSS);
+                    self.put_pixel(x + 11 - i, y + 1 + i, BUTTON_CROSS);
+                }
+            }
+            ButtonIcon::Circle => {
+                for py in 0..12 {
+                    for px in 0..12 {
+                        let dx = px * 2 - 11;
+                        let dy = py * 2 - 11;
+                        let d2 = dx * dx + dy * dy;
+                        if (64..=121).contains(&d2) {
+                            self.put_pixel(x + px, y + py, BUTTON_CIRCLE);
+                        }
+                    }
+                }
+            }
+            ButtonIcon::Triangle => {
+                self.draw_line(x + 6, y + 1, x + 1, y + 10, BUTTON_TRIANGLE);
+                self.draw_line(x + 6, y + 1, x + 11, y + 10, BUTTON_TRIANGLE);
+                self.draw_line(x + 1, y + 10, x + 11, y + 10, BUTTON_TRIANGLE);
+            }
+            ButtonIcon::Square => {
+                self.fill_rect(x as usize + 2, y as usize + 2, 8, 2, BUTTON_SQUARE);
+                self.fill_rect(x as usize + 2, y as usize + 9, 8, 2, BUTTON_SQUARE);
+                self.fill_rect(x as usize + 2, y as usize + 2, 2, 9, BUTTON_SQUARE);
+                self.fill_rect(x as usize + 9, y as usize + 2, 2, 9, BUTTON_SQUARE);
+            }
+            ButtonIcon::Dpad => {
+                self.fill_rect(x as usize + 4, y as usize + 1, 4, 10, BUTTON_DPAD);
+                self.fill_rect(x as usize + 1, y as usize + 4, 10, 4, BUTTON_DPAD);
+            }
+        }
+    }
+
+    pub fn button_hint_width(&self, label: &str) -> usize {
+        17 + self.text_width(label)
+    }
+
+    /// Draws a colored PSP button glyph followed by `label`, returning the x
+    /// coordinate after it.
+    pub fn button_hint(&self, x: usize, y: usize, icon: ButtonIcon, label: &str, fg: u32) -> usize {
+        self.draw_button_icon(x, y + 3, icon);
+        self.text(x + 17, y, label, fg, COLOR_FOOTER);
+        x + self.button_hint_width(label)
     }
 
     /// Draws one line of text. Uses the PSP firmware Japanese font when

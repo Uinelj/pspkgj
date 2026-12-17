@@ -28,8 +28,8 @@ const MAX_SCAN_DEPTH: usize = 4;
 /// Refuse to load absurdly large NPS indexes into memory.
 const MAX_INDEX_SIZE: u64 = 4 * 1024 * 1024;
 
-const HEADER_H: usize = 22;
-const LIST_Y: usize = 24;
+const HEADER_H: usize = 24;
+const LIST_Y: usize = 25;
 const LINE_H: usize = 20;
 const VISIBLE_ROWS: usize = 10;
 const FOOTER_Y: usize = 226;
@@ -414,11 +414,59 @@ fn cancel_pressed() -> bool {
     read_buttons().contains(sys::CtrlButtons::CIRCLE)
 }
 
-fn draw_list(screen: &Screen, library: &Library, selected: usize, scroll: usize) {
-    screen.clear(ui::COLOR_BG);
+fn draw_logo(screen: &Screen, x: usize, y: usize) {
+    screen.fill_rounded_rect_gradient(
+        x,
+        y,
+        20,
+        20,
+        6,
+        ui::rgb(74, 188, 255),
+        ui::rgb(68, 108, 240),
+    );
+    let white = ui::COLOR_TEXT;
+    screen.fill_rect(x + 8, y + 4, 4, 7, white);
+    for i in 0..4 {
+        screen.fill_rect(x + 5 + i, y + 10 + i, 2, 2, white);
+        screen.fill_rect(x + 12 - i, y + 10 + i, 2, 2, white);
+    }
+}
 
-    screen.fill_rect(0, 0, ui::WIDTH, HEADER_H, ui::COLOR_HEADER);
-    screen.text(8, 2, "pkgp", ui::COLOR_ACCENT, ui::COLOR_HEADER);
+fn draw_controls(screen: &Screen, y: usize, is_nps: bool) {
+    let launch = if is_nps { "Download" } else { "Launch" };
+    let gap = 10;
+    let full = screen.button_hint_width(launch)
+        + gap
+        + screen.button_hint_width("Move")
+        + gap
+        + screen.text_width("L/R Page")
+        + gap
+        + screen.button_hint_width("Rescan")
+        + gap
+        + screen.text_width("HOME Exit");
+    let (page, home) = if full <= ui::WIDTH - 28 {
+        ("L/R Page", "HOME Exit")
+    } else {
+        ("Page", "HOME")
+    };
+    let mut x = 14;
+    x = screen.button_hint(x, y, ui::ButtonIcon::Cross, launch, ui::COLOR_TEXT) + gap;
+    x = screen.button_hint(x, y, ui::ButtonIcon::Dpad, "Move", ui::COLOR_TEXT) + gap;
+    screen.text(x, y, page, ui::COLOR_DIM, ui::COLOR_FOOTER);
+    x += screen.text_width(page) + gap;
+    x = screen.button_hint(x, y, ui::ButtonIcon::Triangle, "Rescan", ui::COLOR_TEXT) + gap;
+    screen.text(x, y, home, ui::COLOR_DIM, ui::COLOR_FOOTER);
+}
+
+fn draw_list(screen: &Screen, library: &Library, selected: usize, scroll: usize) {
+    screen.draw_background();
+
+    // Top bar with logo, title and library counts.
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, HEADER_H, ui::rgb(3, 10, 24), 165);
+    screen.fill_rect_alpha(0, HEADER_H - 1, ui::WIDTH, 1, ui::rgb(112, 178, 245), 95);
+    draw_logo(screen, 10, 2);
+    screen.text(36, 2, "pkgp", ui::COLOR_TEXT, ui::COLOR_HEADER);
+
     let count = if library.index_error.is_some() {
         format!("{} ISO  NPS error", library.local_count)
     } else if library.nps_count > 0 {
@@ -426,54 +474,67 @@ fn draw_list(screen: &Screen, library: &Library, selected: usize, scroll: usize)
     } else {
         format!("{} ISO", library.local_count)
     };
-    let count_x = ui::WIDTH
-        .saturating_sub(8)
-        .saturating_sub(screen.text_width(&count));
-    screen.text(count_x, 2, &count, ui::COLOR_TEXT, ui::COLOR_HEADER);
+    let count_color = if library.index_error.is_some() {
+        ui::COLOR_WARN
+    } else {
+        ui::COLOR_TEXT
+    };
+    let count_w = screen.text_width(&count);
+    let pill_w = count_w + 30;
+    let pill_x = ui::WIDTH.saturating_sub(12).saturating_sub(pill_w);
+    screen.fill_rounded_rect_alpha(pill_x, 2, pill_w, 20, 10, ui::rgb(4, 12, 26), 190);
+    screen.fill_circle(
+        pill_x as i32 + 11,
+        12,
+        3,
+        if library.index_error.is_some() {
+            ui::COLOR_WARN
+        } else {
+            ui::COLOR_ACCENT
+        },
+    );
+    screen.text(pill_x + 19, 2, &count, count_color, ui::COLOR_HEADER);
+
+    // Translucent list card.
+    screen.fill_rounded_rect_alpha(4, 24, 472, 200, 10, ui::rgb(5, 12, 26), 152);
 
     if library.games.is_empty() {
         if let Some(err) = &library.index_error {
-            screen.text(
-                8,
-                LIST_Y + 14,
-                "NPS index error",
-                ui::COLOR_WARN,
-                ui::COLOR_BG,
-            );
+            screen.text(24, 54, "NPS index error", ui::COLOR_WARN, ui::COLOR_BG);
             draw_truncated(
                 screen,
-                8,
-                LIST_Y + 34,
+                24,
+                84,
                 err,
-                ui::WIDTH - 16,
+                ui::WIDTH - 48,
                 ui::COLOR_TEXT,
                 ui::COLOR_BG,
             );
             screen.text(
-                8,
-                LIST_Y + 54,
+                24,
+                114,
                 "Fix PSP_GAMES.tsv in PSP/GAME/pkgp",
                 ui::COLOR_DIM,
                 ui::COLOR_BG,
             );
         } else {
             screen.text(
-                8,
-                LIST_Y + 14,
+                24,
+                54,
                 "No ISOs or PSP_GAMES.tsv found",
                 ui::COLOR_WARN,
                 ui::COLOR_BG,
             );
             screen.text(
-                8,
-                LIST_Y + 34,
+                24,
+                84,
                 "ISO folder: ms0:/ISO or ef0:/ISO",
                 ui::COLOR_DIM,
                 ui::COLOR_BG,
             );
             screen.text(
-                8,
-                LIST_Y + 54,
+                24,
+                112,
                 "Index: ms0:/PSP/GAME/pkgp/PSP_GAMES.tsv",
                 ui::COLOR_DIM,
                 ui::COLOR_BG,
@@ -485,11 +546,23 @@ fn draw_list(screen: &Screen, library: &Library, selected: usize, scroll: usize)
             let game = &library.games[index];
             let y = LIST_Y + row * LINE_H;
             let is_selected = index == selected;
-            let row_bg = if is_selected {
-                ui::COLOR_SELECTED_BG
-            } else {
-                ui::COLOR_BG
-            };
+            let row_bg = ui::COLOR_PANEL;
+            if !is_selected && row % 2 == 1 {
+                screen.fill_rect_alpha(10, y - 1, 450, 19, ui::rgb(255, 255, 255), 6);
+            }
+            if is_selected {
+                screen.fill_rounded_rect_gradient(
+                    8,
+                    y - 1,
+                    456,
+                    19,
+                    6,
+                    ui::rgb(48, 126, 224),
+                    ui::rgb(29, 82, 171),
+                );
+                screen.fill_rounded_rect(11, y + 2, 3, 15, 1, ui::COLOR_ACCENT);
+            }
+
             let title_fg = if is_selected {
                 ui::COLOR_SELECTED_TEXT
             } else {
@@ -500,31 +573,35 @@ fn draw_list(screen: &Screen, library: &Library, selected: usize, scroll: usize)
             } else {
                 ui::COLOR_DIM
             };
-            if is_selected {
-                screen.fill_rect(
-                    0,
-                    y.saturating_sub(1),
-                    ui::WIDTH,
-                    LINE_H,
-                    ui::COLOR_SELECTED_BG,
-                );
-            }
-
-            let region_fg = if is_selected {
-                ui::COLOR_SELECTED_TEXT
-            } else if game.region == Region::Unknown {
-                ui::COLOR_DIM
+            let is_local = matches!(game.source, Source::Local);
+            let (badge_bg, badge_fg) = if is_selected {
+                (ui::rgb(255, 255, 255), ui::COLOR_SELECTED_TEXT)
+            } else if is_local {
+                (ui::rgb(18, 72, 74), ui::COLOR_LOCAL)
             } else {
-                ui::COLOR_ACCENT
+                (ui::rgb(24, 48, 100), ui::COLOR_NPS)
             };
-            screen.text(8, y, game.region.code(), region_fg, row_bg);
+            if is_selected {
+                screen.fill_rounded_rect_alpha(18, y + 1, 30, 16, 5, badge_bg, 46);
+            } else {
+                screen.fill_rounded_rect(18, y + 1, 30, 16, 5, badge_bg);
+            }
+            let code = game.region.code();
+            let code_w = screen.text_width(code);
+            screen.text(
+                18 + 30usize.saturating_sub(code_w) / 2,
+                y,
+                code,
+                badge_fg,
+                row_bg,
+            );
 
-            let title_x = 40;
+            let title_x = 54;
             let size = human_size(game.size);
             let size_x = ui::WIDTH
-                .saturating_sub(8)
+                .saturating_sub(20)
                 .saturating_sub(screen.text_width(&size));
-            let title_width = size_x.saturating_sub(6).saturating_sub(title_x);
+            let title_width = size_x.saturating_sub(8).saturating_sub(title_x);
             draw_truncated(
                 screen,
                 title_x,
@@ -536,100 +613,122 @@ fn draw_list(screen: &Screen, library: &Library, selected: usize, scroll: usize)
             );
             screen.text(size_x, y, &size, dim_fg, row_bg);
         }
+
+        let total = library.games.len();
+        if total > VISIBLE_ROWS {
+            let track_x = 469;
+            let track_y = 28;
+            let track_h = 192;
+            screen.fill_rounded_rect_alpha(
+                track_x,
+                track_y,
+                3,
+                track_h,
+                1,
+                ui::rgb(255, 255, 255),
+                24,
+            );
+            let thumb_h = ((track_h * VISIBLE_ROWS) / total).max(18).min(track_h);
+            let max_scroll = total - VISIBLE_ROWS;
+            let thumb_y = track_y
+                + if max_scroll > 0 {
+                    (track_h - thumb_h) * scroll / max_scroll
+                } else {
+                    0
+                };
+            screen.fill_rounded_rect(track_x, thumb_y, 3, thumb_h, 1, ui::COLOR_ACCENT);
+        }
     }
 
-    screen.fill_rect(
+    // Bottom details and button legend.
+    screen.fill_rect_alpha(
         0,
         FOOTER_Y,
         ui::WIDTH,
         ui::HEIGHT - FOOTER_Y,
-        ui::COLOR_FOOTER,
+        ui::rgb(3, 9, 20),
+        190,
     );
-    let mut controls = "X Launch  D-Pad  L/R  TRI Rescan  HOME";
+    screen.fill_rect_alpha(0, FOOTER_Y, ui::WIDTH, 1, ui::rgb(104, 170, 240), 95);
+
     if let Some(game) = library.games.get(selected) {
-        let mut detail = String::new();
+        let mut x = 14;
         if let Some(title_id) = game.title_id {
-            detail.push_str(library.text(title_id));
-            detail.push_str("  ");
+            let id_text = library.text(title_id);
+            screen.text(x, 227, id_text, ui::COLOR_ACCENT, ui::COLOR_FOOTER);
+            x += screen.text_width(id_text) + 10;
         }
-        match game.source {
-            Source::Local => detail.push_str(library.text(game.file_name)),
-            Source::Nps { .. } => {
-                detail.push_str("NPS download (not installed)");
-                controls = "X Download  D-Pad  L/R  TRI Rescan  HOME";
-            }
-        }
+        let (detail, detail_color) = match game.source {
+            Source::Local => (library.text(game.file_name), ui::COLOR_DIM),
+            Source::Nps { .. } => ("NPS download - not installed", ui::COLOR_NPS),
+        };
         draw_truncated(
             screen,
-            8,
+            x,
             227,
-            &detail,
-            ui::WIDTH - 16,
-            ui::COLOR_TEXT,
+            detail,
+            ui::WIDTH.saturating_sub(14).saturating_sub(x),
+            detail_color,
             ui::COLOR_FOOTER,
         );
+        draw_controls(screen, 245, matches!(game.source, Source::Nps { .. }));
     } else {
-        screen.text(8, 227, "No game selected", ui::COLOR_DIM, ui::COLOR_FOOTER);
+        screen.text(14, 227, "No game selected", ui::COLOR_DIM, ui::COLOR_FOOTER);
+        draw_controls(screen, 245, false);
     }
+}
+
+fn draw_launching_common(screen: &Screen, name: &str, path: &str) {
+    screen.draw_background();
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 6, 14), 50);
+
+    let px = 50;
+    let py = 74;
+    let pw = 380;
+    screen.fill_rounded_rect_alpha(px, py, pw, 124, 14, ui::rgb(6, 15, 32), 210);
+    screen.fill_rounded_rect(px + 20, py + 18, 4, 24, 2, ui::COLOR_ACCENT);
+    screen.text(
+        px + 32,
+        py + 18,
+        "Launching...",
+        ui::COLOR_ACCENT,
+        ui::COLOR_BG,
+    );
     draw_truncated(
         screen,
-        8,
-        245,
-        controls,
-        ui::WIDTH - 16,
+        px + 20,
+        py + 52,
+        name,
+        pw - 40,
+        ui::COLOR_TEXT,
+        ui::COLOR_BG,
+    );
+    draw_truncated(
+        screen,
+        px + 20,
+        py + 78,
+        path,
+        pw - 40,
         ui::COLOR_DIM,
-        ui::COLOR_FOOTER,
+        ui::COLOR_BG,
+    );
+    screen.fill_rounded_rect_gradient(
+        px + 20,
+        py + 108,
+        pw - 40,
+        3,
+        1,
+        ui::rgb(70, 170, 255),
+        ui::rgb(124, 232, 214),
     );
 }
 
 fn draw_launching(screen: &Screen, library: &Library, game: &Game) {
-    screen.clear(ui::COLOR_BG);
-    screen.fill_rect(0, 0, ui::WIDTH, HEADER_H, ui::COLOR_HEADER);
-    screen.text(8, 2, "pkgp", ui::COLOR_ACCENT, ui::COLOR_HEADER);
-    screen.text(8, 92, "Launching...", ui::COLOR_ACCENT, ui::COLOR_BG);
-    draw_truncated(
-        screen,
-        8,
-        118,
-        library.text(game.name),
-        ui::WIDTH - 16,
-        ui::COLOR_TEXT,
-        ui::COLOR_BG,
-    );
-    draw_truncated(
-        screen,
-        8,
-        142,
-        library.text(game.path),
-        ui::WIDTH - 16,
-        ui::COLOR_DIM,
-        ui::COLOR_BG,
-    );
+    draw_launching_common(screen, library.text(game.name), library.text(game.path));
 }
 
 fn draw_launching_local(screen: &Screen, name: &str, path: &str) {
-    screen.clear(ui::COLOR_BG);
-    screen.fill_rect(0, 0, ui::WIDTH, HEADER_H, ui::COLOR_HEADER);
-    screen.text(8, 2, "pkgp", ui::COLOR_ACCENT, ui::COLOR_HEADER);
-    screen.text(8, 92, "Launching...", ui::COLOR_ACCENT, ui::COLOR_BG);
-    draw_truncated(
-        screen,
-        8,
-        118,
-        name,
-        ui::WIDTH - 16,
-        ui::COLOR_TEXT,
-        ui::COLOR_BG,
-    );
-    draw_truncated(
-        screen,
-        8,
-        142,
-        path,
-        ui::WIDTH - 16,
-        ui::COLOR_DIM,
-        ui::COLOR_BG,
-    );
+    draw_launching_common(screen, name, path);
 }
 
 fn draw_progress(
@@ -641,136 +740,188 @@ fn draw_progress(
     extra: &str,
     hint: &str,
 ) {
-    screen.clear(ui::COLOR_BG);
-    screen.fill_rect(0, 0, ui::WIDTH, HEADER_H, ui::COLOR_HEADER);
-    screen.text(8, 2, "pkgp", ui::COLOR_ACCENT, ui::COLOR_HEADER);
-    screen.text(8, 44, phase, ui::COLOR_ACCENT, ui::COLOR_BG);
+    screen.draw_background();
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 6, 14), 72);
+
+    let px = 40;
+    let py = 38;
+    let pw = 400;
+    screen.fill_rounded_rect_alpha(px, py, pw, 176, 14, ui::rgb(7, 16, 34), 210);
+    screen.fill_rounded_rect(px + 20, py + 16, 4, 24, 2, ui::COLOR_ACCENT);
+    screen.text(px + 32, py + 16, phase, ui::COLOR_ACCENT, ui::COLOR_BG);
     draw_truncated(
         screen,
-        8,
-        66,
+        px + 20,
+        py + 46,
         name,
-        ui::WIDTH - 16,
+        pw - 40,
         ui::COLOR_TEXT,
         ui::COLOR_BG,
     );
 
+    let bar_x = px + 20;
+    let bar_y = py + 122;
+    let bar_w = pw - 40;
+    let bar_h = 14;
     if let Some(pct) = download::percent(done, total) {
         let sizes = format!("{} / {}", human_size(done), human_size(total));
-        screen.text(8, 104, &sizes, ui::COLOR_TEXT, ui::COLOR_BG);
+        screen.text(bar_x, py + 90, &sizes, ui::COLOR_TEXT, ui::COLOR_BG);
         let pct_text = format!("{pct}%");
         let pct_x = ui::WIDTH
-            .saturating_sub(8)
+            .saturating_sub(px + 20)
             .saturating_sub(screen.text_width(&pct_text));
-        screen.text(pct_x, 104, &pct_text, ui::COLOR_ACCENT, ui::COLOR_BG);
-
-        let bar_x = 8;
-        let bar_w = ui::WIDTH - 16;
-        screen.fill_rect(bar_x, 128, bar_w, 10, ui::COLOR_FOOTER);
-        let fill = bar_w * pct as usize / 100;
-        if fill > 0 {
-            screen.fill_rect(bar_x, 128, fill, 10, ui::COLOR_ACCENT);
+        screen.text(pct_x, py + 90, &pct_text, ui::COLOR_ACCENT, ui::COLOR_BG);
+        screen.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 7, ui::rgb(20, 38, 68));
+        if pct > 0 {
+            let fill = ((bar_w * pct as usize) / 100).max(bar_h);
+            screen.fill_rounded_rect_gradient(
+                bar_x,
+                bar_y,
+                fill.min(bar_w),
+                bar_h,
+                7,
+                ui::rgb(70, 170, 255),
+                ui::rgb(124, 232, 214),
+            );
         }
     } else if done > 0 {
         let written = format!("{} written", human_size(done));
-        screen.text(8, 104, &written, ui::COLOR_TEXT, ui::COLOR_BG);
+        screen.text(bar_x, py + 90, &written, ui::COLOR_TEXT, ui::COLOR_BG);
+        screen.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 7, ui::rgb(20, 38, 68));
+        let segment = 96.min(bar_w);
+        let travel = bar_w - segment;
+        let pos = if travel > 0 {
+            ((done / 32_768) as usize * 13) % (travel + 1)
+        } else {
+            0
+        };
+        screen.fill_rounded_rect_gradient(
+            bar_x + pos,
+            bar_y,
+            segment,
+            bar_h,
+            7,
+            ui::rgb(70, 170, 255),
+            ui::rgb(124, 232, 214),
+        );
     } else if !extra.is_empty() {
         draw_truncated(
             screen,
-            8,
-            104,
+            bar_x,
+            py + 90,
             extra,
-            ui::WIDTH - 16,
+            bar_w,
             ui::COLOR_TEXT,
             ui::COLOR_BG,
         );
     }
 
     if !hint.is_empty() {
-        screen.fill_rect(
-            0,
-            FOOTER_Y,
-            ui::WIDTH,
-            ui::HEIGHT - FOOTER_Y,
-            ui::COLOR_FOOTER,
-        );
-        screen.text(8, 242, hint, ui::COLOR_DIM, ui::COLOR_FOOTER);
+        let label = hint.strip_prefix("Circle ").unwrap_or(hint);
+        let width = screen.button_hint_width(label);
+        let hx = (ui::WIDTH - width) / 2;
+        screen.button_hint(hx, 230, ui::ButtonIcon::Circle, label, ui::COLOR_TEXT);
     }
 }
 
 fn draw_problem(screen: &Screen, heading: &str, message: &str, detail: &str) {
-    screen.clear(ui::COLOR_ERROR_BG);
-    screen.fill_rect(0, 0, ui::WIDTH, HEADER_H, ui::COLOR_HEADER);
-    screen.text(8, 2, "pkgp", ui::COLOR_ACCENT, ui::COLOR_HEADER);
-    screen.text(8, 76, heading, ui::COLOR_WARN, ui::COLOR_ERROR_BG);
+    screen.draw_background();
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(26, 4, 12), 145);
+    let px = 40;
+    let py = 42;
+    let pw = 400;
+    screen.fill_rounded_rect_alpha(px, py, pw, 176, 14, ui::rgb(34, 9, 18), 220);
+    screen.fill_rounded_rect(px + 20, py + 18, 4, 24, 2, ui::COLOR_WARN);
+    screen.text(
+        px + 34,
+        py + 18,
+        heading,
+        ui::COLOR_WARN,
+        ui::COLOR_ERROR_BG,
+    );
     draw_truncated(
         screen,
-        8,
-        104,
+        px + 20,
+        py + 56,
         message,
-        ui::WIDTH - 16,
+        pw - 40,
         ui::COLOR_TEXT,
         ui::COLOR_ERROR_BG,
     );
     draw_truncated(
         screen,
-        8,
-        128,
+        px + 20,
+        py + 84,
         detail,
-        ui::WIDTH - 16,
+        pw - 40,
         ui::COLOR_DIM,
         ui::COLOR_ERROR_BG,
     );
+    let prompt = "Press X or Circle to return to the list.";
+    let w = screen.text_width(prompt);
     screen.text(
-        8,
-        196,
-        "Press X or Circle to return to the list.",
+        (ui::WIDTH.saturating_sub(w)) / 2,
+        236,
+        prompt,
         ui::COLOR_DIM,
-        ui::COLOR_ERROR_BG,
+        ui::COLOR_BG,
     );
 }
 
 fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i32) {
-    screen.clear(ui::COLOR_ERROR_BG);
-    screen.fill_rect(0, 0, ui::WIDTH, HEADER_H, ui::COLOR_HEADER);
-    screen.text(8, 2, "pkgp", ui::COLOR_ACCENT, ui::COLOR_HEADER);
-    screen.text(8, 72, "Launch failed", ui::COLOR_WARN, ui::COLOR_ERROR_BG);
+    screen.draw_background();
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(26, 4, 12), 145);
+    let px = 40;
+    let py = 32;
+    let pw = 400;
+    screen.fill_rounded_rect_alpha(px, py, pw, 200, 14, ui::rgb(34, 9, 18), 220);
+    screen.fill_rounded_rect(px + 20, py + 16, 4, 24, 2, ui::COLOR_WARN);
+    screen.text(
+        px + 34,
+        py + 16,
+        "Launch failed",
+        ui::COLOR_WARN,
+        ui::COLOR_ERROR_BG,
+    );
     let message = format!("Error code 0x{:08X}", code as u32);
-    screen.text(8, 98, &message, ui::COLOR_TEXT, ui::COLOR_ERROR_BG);
+    screen.text(
+        px + 20,
+        py + 48,
+        &message,
+        ui::COLOR_TEXT,
+        ui::COLOR_ERROR_BG,
+    );
     if let Some(game) = game {
         draw_truncated(
             screen,
-            8,
-            124,
+            px + 20,
+            py + 76,
             library.text(game.name),
-            ui::WIDTH - 16,
+            pw - 40,
             ui::COLOR_TEXT,
             ui::COLOR_ERROR_BG,
         );
         draw_truncated(
             screen,
-            8,
-            148,
+            px + 20,
+            py + 102,
             library.text(game.path),
-            ui::WIDTH - 16,
+            pw - 40,
             ui::COLOR_DIM,
             ui::COLOR_ERROR_BG,
         );
     }
     screen.text(
-        8,
-        196,
-        "Check that ARK-4 is running (SystemCtrlForUser).",
+        px + 20,
+        py + 132,
+        "ARK-4 required (SystemCtrlForUser)",
         ui::COLOR_DIM,
         ui::COLOR_ERROR_BG,
     );
-    screen.text(
-        8,
-        220,
-        "Press X to return to the list.",
-        ui::COLOR_DIM,
-        ui::COLOR_ERROR_BG,
-    );
+    let label = "Back";
+    let width = screen.button_hint_width(label);
+    let hx = (ui::WIDTH - width) / 2;
+    screen.button_hint(hx, py + 166, ui::ButtonIcon::Cross, label, ui::COLOR_TEXT);
 }
 
 /// Writes PSAR ISO blocks to the temporary output file while updating the
@@ -1040,9 +1191,11 @@ pub fn run() {
     let mut prev = sys::CtrlButtons::empty();
     let mut state = State::List;
     let mut client: Option<HttpClient> = None;
+    let mut redraw = true;
 
     loop {
         let now = read_buttons();
+        let mut changed = false;
 
         if !matches!(&state, State::List) {
             if just_pressed(now, prev, sys::CtrlButtons::CROSS)
@@ -1051,17 +1204,21 @@ pub fn run() {
                 || just_pressed(now, prev, sys::CtrlButtons::START)
             {
                 state = State::List;
+                changed = true;
             }
         } else {
             if just_pressed(now, prev, sys::CtrlButtons::UP) && selected > 0 {
                 selected -= 1;
+                changed = true;
             }
             if just_pressed(now, prev, sys::CtrlButtons::DOWN) && selected + 1 < library.games.len()
             {
                 selected += 1;
+                changed = true;
             }
             if just_pressed(now, prev, sys::CtrlButtons::LEFT) {
                 selected = selected.saturating_sub(VISIBLE_ROWS);
+                changed = true;
             }
             if just_pressed(now, prev, sys::CtrlButtons::RIGHT) && !library.games.is_empty() {
                 let next = selected.saturating_add(VISIBLE_ROWS);
@@ -1070,6 +1227,7 @@ pub fn run() {
                 } else {
                     library.games.len() - 1
                 };
+                changed = true;
             }
             if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
                 let previous_id = library
@@ -1097,8 +1255,10 @@ pub fn run() {
                 if selected >= library.games.len() {
                     selected = library.games.len().saturating_sub(1);
                 }
+                changed = true;
             }
             if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
+                changed = true;
                 let action = library
                     .games
                     .get(selected)
@@ -1183,16 +1343,22 @@ pub fn run() {
             adjust_scroll(&mut scroll, selected, library.games.len());
         }
 
-        match &state {
-            State::List => draw_list(&screen, &library, selected, scroll),
-            State::LaunchFailed(code) => {
-                draw_failure(&screen, &library, library.games.get(selected), *code)
+        if changed {
+            redraw = true;
+        }
+        if redraw {
+            match &state {
+                State::List => draw_list(&screen, &library, selected, scroll),
+                State::LaunchFailed(code) => {
+                    draw_failure(&screen, &library, library.games.get(selected), *code)
+                }
+                State::DownloadFailed {
+                    heading,
+                    message,
+                    detail,
+                } => draw_problem(&screen, heading, message, detail),
             }
-            State::DownloadFailed {
-                heading,
-                message,
-                detail,
-            } => draw_problem(&screen, heading, message, detail),
+            redraw = false;
         }
         present();
         prev = now;
