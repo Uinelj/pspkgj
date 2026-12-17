@@ -38,9 +38,8 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp target/mipsel-sony-psp/release/pkgp.EBOOT.PBP "dist/pkgp-${GITHUB_REF_NAME}.EBOOT.PBP"
-          cp target/mipsel-sony-psp/release/pkgp.EBOOT.PBP "dist/pkgp.EBOOT.PBP"
           cd dist
-          sha256sum "pkgp-${GITHUB_REF_NAME}.EBOOT.PBP" "pkgp.EBOOT.PBP" > sha256sums.txt
+          sha256sum "pkgp-${GITHUB_REF_NAME}.EBOOT.PBP" > sha256sums.txt
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -56,6 +55,8 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # Clean up the redundant generic-named EBOOT from v0.1 reruns.
+            gh release delete-asset "$TAG" "pkgp.EBOOT.PBP" --yes >/dev/null 2>&1 || true
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \

@@ -54,7 +54,7 @@ nightly with `rust-src` plus `cargo-psp 0.2.10`, runs `cargo host-test`,
 builds the release EBOOT with `cargo psp --release`, uploads a workflow
 artifact, and creates the matching GitHub Release with:
 
-- `pkgp-<tag>.EBOOT.PBP` and `pkgp.EBOOT.PBP`
+- `pkgp-<tag>.EBOOT.PBP`
 - `sha256sums.txt`
 
 The first tagged release is `v0.1`. Install the EBOOT at
