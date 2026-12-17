@@ -206,11 +206,26 @@ losing input.
 The **Queue** page lists each queued game with a colored status badge
 (`Queued`, `Download`, `Ready`, `Extract`, `Done`, `Failed`), cached icon,
 name and byte size or percentage/bytes, plus the inline activity meter. The
-selected row's details (or its error message) are shown in the footer.
-**Cross** launches a completed ISO or starts/resumes an idle queue; **Square**
-removes a queued/done/failed item; **Triangle** clears done and failed entries;
-**Circle** cancels active background transfers, or returns to the Library when
-the queue is idle.
+selected row's details (or its error message) are shown in the footer; failed
+rows show **`Details`** as the Cross action.
+
+- **Cross** on a completed ISO launches it; on a failed item it opens the full
+  **Task failed** details card (`Cross Retry`, `Circle Back`); on an idle queue
+  item it starts/resumes the queue.
+- **Square** removes a queued/done/failed item; **Triangle** clears done and
+  failed entries; **Circle** cancels active background transfers, or returns to
+  the Library when the queue is idle.
+
+When any queued job fails, a warning toast appears immediately (`Failed: name
+- open Queue for details`), the top-bar status pill shows the failed count,
+and the failed row stays in the Queue until retried, removed or cleared.
+Every failure is appended to a plain-text troubleshooting log at
+`ms0:/PSP/GAME/pkgp/cache/errors.log` (or `ef0:` on a PSP Go), including the
+title ID, game name, stage-prefixed error message (`Download:`, `Network:`,
+`Extraction:`, `Launch:`, `Setup:`) and source URL. Common errors seen there
+include Wi-Fi/APCTL failures, HTTP status codes (e.g. `Server returned HTTP
+404`), size/resume mismatches, Memory Stick I/O or free-space errors, and
+unsupported/PBP-only extraction errors.
 
 Put `.iso` images in `ms0:/ISO` (or `ef0:/ISO`); subdirectories are scanned up
 to four levels deep. Start **pkgp** from the PSP's Game menu.
@@ -340,7 +355,7 @@ concurrency should be verified on hardware.
 | --- | --- | --- | --- |
 | D-Pad Up / Down | Move selection | Move OSK cursor (while OSK open) | Move selection |
 | D-Pad Left / Right | Move one page | Move OSK cursor (while OSK open) | Move one page |
-| Cross | Launch installed ISO / toggle uninstalled NPS queue | Open PSP system keyboard | Launch Done item / Start or resume idle queue |
+| Cross | Launch installed ISO / toggle uninstalled NPS queue | Open PSP system keyboard | Launch Done item / Open Failed details / Start idle queue |
 | Circle | Open Search when query active | Return to Library | Cancel active queue, or return to Library |
 | Square | Cycle sort order | Clear query | Remove selected non-active item |
 | Triangle | Rescan library; retries catalog fetch if missing | Same | Clear Done and Failed items |
@@ -425,6 +440,11 @@ Smoke tests with the release build covered:
 - UX polish smoke pass: filter chips, action toasts, queue inline progress
   bars, queue highlight slides, search result icons/zebra rows, empty states,
   and contextual footer hints.
+- Queue failure reporting with a 404 fixture: warning toast on the Library,
+  `1 failed` top-bar status, failed row in Queue with inline error footer,
+  `Details` action opening the full Task failed card, retry re-running the
+  failed item, and the exact stage-prefixed error + URL appended to
+  `cache/errors.log`.
 - First-boot catalog fetch against the live HTTP NoPayStation endpoint on an
   empty memstick: `FIRST BOOT SETUP` progress screen, successful download of
   the ~650 KB `PSP_GAMES.tsv`, validation/rename and automatic library load

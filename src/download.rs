@@ -48,6 +48,11 @@ pub fn cache_dir(device: &str) -> String {
     format!("{}/{CACHE_DIR}", device_root(device))
 }
 
+/// Persistent log of queue/download/extraction failures for troubleshooting.
+pub fn error_log_path(device: &str) -> String {
+    format!("{}/errors.log", cache_dir(device))
+}
+
 /// Turns a title ID into a safe single path component.
 ///
 /// Valid NPS title IDs (letters and digits) are returned unchanged. Any other

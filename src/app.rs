@@ -55,6 +55,7 @@ enum Page {
 enum State {
     Normal,
     LaunchFailed(i32),
+    TaskError(u32),
 }
 
 /// Byte range of a string stored in [`Library::arena`].
@@ -258,6 +259,8 @@ struct QueueShared {
     running: bool,
     next_id: u32,
     done_generation: u32,
+    failure_generation: u32,
+    last_failed_id: u32,
     storage_device: &'static str,
 }
 
@@ -269,6 +272,8 @@ impl QueueShared {
             running: false,
             next_id: 1,
             done_generation: 0,
+            failure_generation: 0,
+            last_failed_id: 0,
             storage_device: "ms0:",
         }
     }
@@ -2552,6 +2557,8 @@ fn draw_queue(
         let mut cx = 10;
         let (action, action_color) = if done_selected {
             ("Launch", ui::COLOR_TEXT)
+        } else if item.status == QueueStatus::Failed {
+            ("Details", ui::COLOR_WARN)
         } else if queue_running {
             ("Running", ui::COLOR_DIM)
         } else {
@@ -2708,6 +2715,144 @@ fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i
     screen.button_hint(hx, py + 152, ui::ButtonIcon::Cross, label, ui::COLOR_TEXT);
 }
 
+fn draw_wrapped_text(
+    screen: &Screen,
+    x: usize,
+    y: usize,
+    max_width: usize,
+    max_lines: usize,
+    text: &str,
+    fg: u32,
+    bg: u32,
+) {
+    let mut line_start = 0usize;
+    let mut line_no = 0usize;
+    let mut line_y = y;
+    while line_start < text.len() && line_no < max_lines {
+        if text[line_start..].trim().is_empty() {
+            break;
+        }
+        let mut fit_end = line_start;
+        let mut last_space = None;
+        for (offset, ch) in text[line_start..].char_indices() {
+            let next = line_start + offset + ch.len_utf8();
+            if screen.text_width(&text[line_start..next]) > max_width {
+                break;
+            }
+            fit_end = next;
+            if ch == ' ' || ch == '\t' {
+                last_space = Some(next);
+            }
+        }
+        if fit_end == line_start {
+            break;
+        }
+        let mut line_end = fit_end;
+        if fit_end < text.len() {
+            if let Some(space) = last_space {
+                if space > line_start {
+                    line_end = space;
+                }
+            }
+        }
+        let piece = text[line_start..line_end].trim_end();
+        screen.text(x, line_y, piece, fg, bg);
+        line_start = line_end;
+        while line_start < text.len() {
+            let ch = text[line_start..].chars().next().unwrap_or('\0');
+            if !ch.is_whitespace() {
+                break;
+            }
+            line_start += ch.len_utf8();
+        }
+        line_y += 14;
+        line_no += 1;
+    }
+}
+
+fn draw_task_error(screen: &Screen, item: &QueueItem) {
+    screen.draw_background(0, 0);
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(24, 4, 10), 125);
+
+    let px = 36;
+    let py = 32;
+    let pw = 408;
+    screen.fill_rounded_rect_alpha(px, py, pw, 190, 11, ui::rgb(30, 9, 18), 232);
+    screen.fill_rounded_rect(px + 16, py + 14, 3, 18, 1, ui::COLOR_WARN);
+    screen.text(
+        px + 26,
+        py + 12,
+        "Task failed",
+        ui::COLOR_WARN,
+        ui::COLOR_ERROR_BG,
+    );
+
+    draw_truncated(
+        screen,
+        px + 16,
+        py + 38,
+        &item.name,
+        pw - 32,
+        ui::COLOR_TEXT,
+        ui::COLOR_ERROR_BG,
+    );
+    let mut meta_x = px + 16;
+    screen.text(
+        meta_x,
+        py + 58,
+        &item.title_id,
+        ui::COLOR_ACCENT,
+        ui::COLOR_ERROR_BG,
+    );
+    meta_x += screen.text_width(&item.title_id) + 8;
+    draw_truncated(
+        screen,
+        meta_x,
+        py + 58,
+        &item.url,
+        pw.saturating_sub(32 + (meta_x - px)),
+        ui::COLOR_DIM,
+        ui::COLOR_ERROR_BG,
+    );
+
+    let error = item
+        .error
+        .as_deref()
+        .unwrap_or("No error details were recorded.");
+    draw_wrapped_text(
+        screen,
+        px + 16,
+        py + 80,
+        pw - 32,
+        4,
+        error,
+        ui::COLOR_TEXT,
+        ui::COLOR_ERROR_BG,
+    );
+    screen.text(
+        px + 16,
+        py + 142,
+        "Check Wi-Fi and Memory Stick free space.",
+        ui::COLOR_DIM,
+        ui::COLOR_ERROR_BG,
+    );
+    screen.text(
+        px + 16,
+        py + 162,
+        "Error log: cache/errors.log",
+        ui::COLOR_DIM,
+        ui::COLOR_ERROR_BG,
+    );
+
+    let gap = 20;
+    let retry_w = screen.button_hint_width("Retry");
+    let back_w = screen.button_hint_width("Back");
+    let total = retry_w + gap + back_w;
+    let mut hx = (ui::WIDTH.saturating_sub(total)) / 2;
+    hx = screen.button_hint(hx, 232, ui::ButtonIcon::Cross, "Retry", ui::COLOR_TEXT) + gap;
+    let _ = screen.button_hint(hx, 232, ui::ButtonIcon::Circle, "Back", ui::COLOR_TEXT);
+}
+
 fn apply_extraction_outcome(queue: &mut [QueueItem], index: usize, outcome: Outcome) {
     match outcome {
         Outcome::Done => {
@@ -2726,12 +2871,46 @@ fn apply_extraction_outcome(queue: &mut [QueueItem], index: usize, outcome: Outc
             queue[index].status = QueueStatus::Failed;
             queue[index].done = 0;
             queue[index].total = 0;
-            queue[index].error = Some(format!("{failure}"));
+            queue[index].error = Some(format!("Extraction: {failure}"));
         }
     }
 }
 
-fn apply_extraction_by_id(queue: &mut QueueShared, id: u32, outcome: Outcome) {
+fn append_error_log(storage: &str, title_id: &str, name: &str, detail: &str, error: &str) {
+    let dir = download::cache_dir(storage);
+    let _ = sysio::mkdir_all(&dir);
+    let path = download::error_log_path(storage);
+    if let Some(mut file) = File::append(&path) {
+        let line = format!("[{title_id}] {name}\n  error: {error}\n  source: {detail}\n");
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn record_failure_event(queue: &mut QueueShared, id: u32, storage: &str) {
+    let Some(item) = queue.items.iter().find(|item| item.id == id) else {
+        return;
+    };
+    let title_id = item.title_id.clone();
+    let name = item.name.clone();
+    let detail = item.url.clone();
+    let error = item
+        .error
+        .clone()
+        .unwrap_or_else(|| String::from("Unknown error"));
+    queue.failure_generation = queue.failure_generation.wrapping_add(1);
+    queue.last_failed_id = id;
+    append_error_log(storage, &title_id, &name, &detail, &error);
+}
+
+fn mark_item_failed(queue: &mut QueueShared, id: u32, storage: &str, message: String) {
+    if let Some(item) = queue.items.iter_mut().find(|item| item.id == id) {
+        item.status = QueueStatus::Failed;
+        item.error = Some(message);
+    }
+    record_failure_event(queue, id, storage);
+}
+
+fn apply_extraction_by_id(queue: &mut QueueShared, id: u32, outcome: Outcome, storage: &str) {
     let Some(index) = find_item_index(queue, id) else {
         return;
     };
@@ -2739,6 +2918,8 @@ fn apply_extraction_by_id(queue: &mut QueueShared, id: u32, outcome: Outcome) {
     apply_extraction_outcome(&mut queue.items, index, outcome);
     if queue.items[index].status == QueueStatus::Done && !was_done {
         queue.done_generation = queue.done_generation.wrapping_add(1);
+    } else if queue.items[index].status == QueueStatus::Failed {
+        record_failure_event(queue, id, storage);
     }
 }
 
@@ -2755,8 +2936,12 @@ fn fail_pending_queue(message: &str) {
                 item.status = QueueStatus::Failed;
                 item.done = 0;
                 item.total = 0;
-                item.error = Some(String::from(message));
+                item.error = Some(format!("Setup: {message}"));
+                q.last_failed_id = item.id;
             }
+        }
+        if q.last_failed_id != 0 {
+            q.failure_generation = q.failure_generation.wrapping_add(1);
         }
         q.running = false;
     });
@@ -2801,7 +2986,7 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
             if worker.poll().is_some() {
                 let outcome = worker.finish();
                 active_extract = None;
-                with_queue(|q| apply_extraction_by_id(q, id, outcome));
+                with_queue(|q| apply_extraction_by_id(q, id, outcome, storage));
             } else {
                 let written = worker.written();
                 with_queue(|q| {
@@ -2848,10 +3033,12 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                 } else {
                     let _ = sysio::remove(&part);
                     with_queue(|q| {
-                        if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
-                            item.status = QueueStatus::Failed;
-                            item.error = Some(String::from("Could not start extraction"));
-                        }
+                        mark_item_failed(
+                            q,
+                            id,
+                            storage,
+                            String::from("Extraction: Could not start extraction"),
+                        )
                     });
                 }
             }
@@ -2912,10 +3099,12 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
             }
             if !url.starts_with("http://") {
                 with_queue(|q| {
-                    if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
-                        item.status = QueueStatus::Failed;
-                        item.error = Some(String::from("Only http:// NPS links are supported"));
-                    }
+                    mark_item_failed(
+                        q,
+                        id,
+                        storage,
+                        String::from("Download: Only http:// NPS links are supported"),
+                    )
                 });
                 continue;
             }
@@ -2932,12 +3121,7 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                 match HttpClient::new() {
                     Ok(new_client) => client = Some(new_client),
                     Err(err) => {
-                        with_queue(|q| {
-                            if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
-                                item.status = QueueStatus::Failed;
-                                item.error = Some(format!("{err}"));
-                            }
-                        });
+                        with_queue(|q| mark_item_failed(q, id, storage, format!("Network: {err}")));
                         break;
                     }
                 }
@@ -3013,10 +3197,7 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                     });
                     if !QUEUE_CANCEL.load(Ordering::Relaxed) {
                         with_queue(|q| {
-                            if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
-                                item.status = QueueStatus::Failed;
-                                item.error = Some(String::from("Download canceled"));
-                            }
+                            mark_item_failed(q, id, storage, String::from("Download: canceled"))
                         });
                     }
                     continue;
@@ -3029,11 +3210,10 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                     };
                     with_queue(|q| {
                         if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
-                            item.status = QueueStatus::Failed;
                             item.done = partial;
                             item.total = expected;
-                            item.error = Some(format!("{err}"));
                         }
+                        mark_item_failed(q, id, storage, format!("Download: {err}"));
                     });
                 }
             }
@@ -3075,7 +3255,7 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
         if let Some(id) = active_extract.take() {
             worker.cancel();
             let outcome = worker.finish();
-            with_queue(|q| apply_extraction_by_id(q, id, outcome));
+            with_queue(|q| apply_extraction_by_id(q, id, outcome, storage));
         }
         with_queue(|q| {
             q.running = false;
@@ -3479,6 +3659,7 @@ pub fn run() {
         until: now_us() + 2_500_000,
     });
     let mut seen_done_generation = with_queue(|q| q.done_generation);
+    let mut seen_failure_generation = with_queue(|q| q.failure_generation);
     let mut prev = sys::CtrlButtons::empty();
     let mut state = State::Normal;
     let mut redraw = true;
@@ -3494,7 +3675,55 @@ pub fn run() {
             toast = None;
         }
 
-        if !matches!(&state, State::Normal) {
+        if let &State::TaskError(id) = &state {
+            if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
+                let name = with_queue(|q| {
+                    if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                        if item.status == QueueStatus::Failed {
+                            item.status = QueueStatus::Queued;
+                            item.error = None;
+                            item.done = 0;
+                            item.total = item.size;
+                        }
+                        Some(item.name.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(name) = name {
+                    let started = start_queue_if_idle(library.storage_device, false);
+                    let running = with_queue(|q| q.running);
+                    state = State::Normal;
+                    page = Page::Queue;
+                    if started {
+                        set_toast(&mut toast, format!("Retrying: {name}"), ui::COLOR_ACCENT);
+                    } else if running {
+                        set_toast(
+                            &mut toast,
+                            format!("Queued retry: {name}"),
+                            ui::COLOR_ACCENT,
+                        );
+                    } else {
+                        set_toast(
+                            &mut toast,
+                            String::from("Could not start queue worker"),
+                            ui::COLOR_WARN,
+                        );
+                    }
+                } else {
+                    state = State::Normal;
+                    page = Page::Queue;
+                }
+                changed = true;
+            } else if just_pressed(now, prev, sys::CtrlButtons::CIRCLE)
+                || just_pressed(now, prev, sys::CtrlButtons::TRIANGLE)
+                || just_pressed(now, prev, sys::CtrlButtons::START)
+            {
+                state = State::Normal;
+                page = Page::Queue;
+                changed = true;
+            }
+        } else if !matches!(&state, State::Normal) {
             if just_pressed(now, prev, sys::CtrlButtons::CROSS)
                 || just_pressed(now, prev, sys::CtrlButtons::CIRCLE)
                 || just_pressed(now, prev, sys::CtrlButtons::TRIANGLE)
@@ -3856,7 +4085,11 @@ pub fn run() {
                             })
                         });
                         if let Some((id, status, title_id, name)) = selected_item {
-                            if status == QueueStatus::Done {
+                            if status == QueueStatus::Failed {
+                                state = State::TaskError(id);
+                                page = Page::Queue;
+                                changed = true;
+                            } else if status == QueueStatus::Done {
                                 if let Some(path) =
                                     find_existing_iso(&title_id, library.storage_device)
                                 {
@@ -3868,12 +4101,12 @@ pub fn run() {
                                     changed = true;
                                 } else {
                                     with_queue(|q| {
-                                        if let Some(item) =
-                                            q.items.iter_mut().find(|item| item.id == id)
-                                        {
-                                            item.status = QueueStatus::Failed;
-                                            item.error = Some(String::from("ISO image is missing"));
-                                        }
+                                        mark_item_failed(
+                                            q,
+                                            id,
+                                            library.storage_device,
+                                            String::from("Launch: ISO image is missing"),
+                                        );
                                     });
                                     set_toast(
                                         &mut toast,
@@ -3960,6 +4193,25 @@ pub fn run() {
             changed = true;
         }
 
+        let failure_gen = with_queue(|q| q.failure_generation);
+        if failure_gen != seen_failure_generation {
+            seen_failure_generation = failure_gen;
+            let failed_name = with_queue(|q| {
+                q.items
+                    .iter()
+                    .find(|item| item.id == q.last_failed_id)
+                    .map(|item| item.name.clone())
+            });
+            if let Some(name) = failed_name {
+                set_toast(
+                    &mut toast,
+                    format!("Failed: {name} - open Queue for details"),
+                    ui::COLOR_WARN,
+                );
+            }
+            changed = true;
+        }
+
         let animating = matches!(&state, State::Normal);
         if animating {
             let library_target = (selected.saturating_sub(scroll) as i32) * 16;
@@ -4039,6 +4291,13 @@ pub fn run() {
                         .get(selected)
                         .and_then(|&index| library.games.get(index));
                     draw_failure(&screen, &library, game, *code);
+                }
+                State::TaskError(id) => {
+                    let queue_lock = QueueLock::acquire();
+                    let queue = queue_lock.get();
+                    if let Some(item) = queue.items.iter().find(|item| item.id == *id) {
+                        draw_task_error(&screen, item);
+                    }
                 }
             }
             screen.present();
