@@ -1,5 +1,5 @@
 [toolchain]
 # rust-psp needs a nightly with the built-in `mipsel-sony-psp` target, plus
 # `rust-src` so core/alloc can be rebuilt for it.
-channel = "nightly"
+channel = "nightly-2026-10-01"
 components = ["rust-src"]
