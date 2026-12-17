@@ -291,6 +291,37 @@ impl Screen {
         }
     }
 
+    /// Blits a 14×14 RGBA thumbnail with source-over alpha blending.
+    pub fn draw_thumbnail(&self, x: usize, y: usize, pixels: &[u8]) {
+        const SIZE: usize = 14;
+        if pixels.len() < SIZE * SIZE * 4 {
+            return;
+        }
+        for py in 0..SIZE {
+            let py_abs = y + py;
+            if py_abs >= HEIGHT {
+                break;
+            }
+            let row = unsafe { self.fb_ptr().add(py_abs * STRIDE) };
+            for px in 0..SIZE {
+                let px_abs = x + px;
+                if px_abs >= WIDTH {
+                    break;
+                }
+                let offset = (py * SIZE + px) * 4;
+                let alpha = pixels[offset + 3];
+                if alpha == 0 {
+                    continue;
+                }
+                let color = rgb(pixels[offset], pixels[offset + 1], pixels[offset + 2]);
+                unsafe {
+                    let dest = &mut *row.add(px_abs);
+                    *dest = blend(*dest, color, alpha);
+                }
+            }
+        }
+    }
+
     pub fn fill_rect(&self, x: usize, y: usize, width: usize, height: usize, color: u32) {
         let x_end = x.saturating_add(width).min(WIDTH);
         let y_end = y.saturating_add(height).min(HEIGHT);

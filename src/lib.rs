@@ -9,6 +9,7 @@
 //!   browses.
 //! - [`aes`], [`lzrc`], [`pkg`], [`psar`]: PSP PKG item decryption and
 //!   `NPUMDIMG` PSAR → ISO extraction.
+//! - [`png`]: bounded PNG decoding to tiny cached RGBA cover thumbnails.
 
 #![no_std]
 
@@ -30,6 +31,7 @@ pub mod iso9660;
 pub mod lzrc;
 pub mod nps;
 pub mod pkg;
+pub mod png;
 pub mod psar;
 pub mod region;
 pub mod sfo;

@@ -14,6 +14,7 @@ psp = ["dep:psp"]
 
 [dependencies]
 psp = { version = "0.3.14", optional = true }
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
 
 [[bin]]
 name = "pkgp"

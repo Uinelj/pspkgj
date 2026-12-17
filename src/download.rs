@@ -56,6 +56,27 @@ pub fn safe_stem(title_id: &str) -> String {
     stem
 }
 
+/// Canonical filename stem for cached icon/thumbnail files.
+///
+/// NPS title IDs omit the hyphen (`NPEZ00044`) while ISO volume descriptors
+/// format it as `NPEZ-00044`; both must share one icon cache key.
+pub fn icon_stem(title_id: &str) -> String {
+    let mut stem = String::new();
+    for ch in title_id.chars().take(32) {
+        if ch.is_ascii_alphanumeric() {
+            stem.push(ch.to_ascii_uppercase());
+        } else if ch == '-' {
+            continue;
+        } else {
+            stem.push('_');
+        }
+    }
+    if stem.is_empty() {
+        stem.push_str("GAME");
+    }
+    stem
+}
+
 /// Final ISO path for a downloaded NPS game.
 pub fn iso_path(device: &str, title_id: &str) -> String {
     format!("{}/{}.iso", iso_dir(device), safe_stem(title_id))
@@ -137,6 +158,14 @@ mod tests {
         assert_eq!(safe_stem("a/b\\c.d"), "a_b_c_d");
         assert_eq!(safe_stem(""), "game");
         assert_eq!(safe_stem("abc123"), "abc123");
+    }
+
+    #[test]
+    fn icon_ids_are_canonical() {
+        assert_eq!(icon_stem("NPEZ-00044"), "NPEZ00044");
+        assert_eq!(icon_stem("npez00044"), "NPEZ00044");
+        assert_eq!(icon_stem("../evil"), "___EVIL");
+        assert_eq!(icon_stem(""), "GAME");
     }
 
     #[test]

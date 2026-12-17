@@ -9,6 +9,7 @@ use alloc::format;
 use alloc::vec;
 use core::ffi::c_void;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use psp::sys::{self, NetModule};
 
@@ -134,13 +135,36 @@ impl Drop for RequestGuard {
     }
 }
 
-/// Initialized PSP network stack and HTTP template.
-pub struct HttpClient {
-    template: i32,
+static NET_STATE_LOCK: AtomicBool = AtomicBool::new(false);
+static NET_REFCOUNT: AtomicU32 = AtomicU32::new(0);
+
+fn lock_net_state() {
+    while NET_STATE_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        unsafe {
+            sys::sceKernelDelayThread(100);
+        }
+    }
 }
 
-impl HttpClient {
-    pub fn new() -> Result<Self, Error> {
+fn unlock_net_state() {
+    NET_STATE_LOCK.store(false, Ordering::Release);
+}
+
+/// Initializes the shared PSP network/HTTP stack once. Queue and icon HTTP
+/// clients share it, so a slow icon fetch can never block a queue download.
+fn acquire_network_stack() -> Result<(), Error> {
+    lock_net_state();
+    let count = NET_REFCOUNT.load(Ordering::Relaxed);
+    if count > 0 {
+        NET_REFCOUNT.store(count + 1, Ordering::Relaxed);
+        unlock_net_state();
+        return Ok(());
+    }
+
+    let result = (|| -> Result<(), Error> {
         let modules = [
             (NetModule::NetCommon, "NetCommon"),
             (NetModule::NetInet, "NetInet"),
@@ -153,7 +177,6 @@ impl HttpClient {
                 return Err(Error::ModuleLoad { module: name, code });
             }
         }
-
         unsafe {
             let code = sys::sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024);
             if code < 0 {
@@ -190,24 +213,75 @@ impl HttpClient {
                     code,
                 });
             }
+        }
+        Ok(())
+    })();
 
-            let mut agent = *b"pkgp/0.1\0";
-            let template = sys::sceHttpCreateTemplate(agent.as_mut_ptr(), 1, 0);
-            if template < 0 {
-                sys::sceHttpEnd();
-                return Err(Error::Template(template));
-            }
+    match &result {
+        Ok(()) => NET_REFCOUNT.store(1, Ordering::Relaxed),
+        Err(_) => NET_REFCOUNT.store(0, Ordering::Relaxed),
+    }
+    unlock_net_state();
+    result
+}
+
+fn release_network_stack() {
+    lock_net_state();
+    let count = NET_REFCOUNT.load(Ordering::Relaxed);
+    if count <= 1 {
+        NET_REFCOUNT.store(0, Ordering::Relaxed);
+        unsafe {
+            sys::sceHttpEnd();
+            sys::sceNetApctlTerm();
+            sys::sceNetResolverTerm();
+            sys::sceNetInetTerm();
+            sys::sceNetTerm();
+            sys::sceUtilityUnloadNetModule(NetModule::NetHttp);
+            sys::sceUtilityUnloadNetModule(NetModule::NetParseUri);
+            sys::sceUtilityUnloadNetModule(NetModule::NetInet);
+            sys::sceUtilityUnloadNetModule(NetModule::NetCommon);
+        }
+    } else {
+        NET_REFCOUNT.store(count - 1, Ordering::Relaxed);
+    }
+    unlock_net_state();
+}
+
+/// Initialized PSP network stack and HTTP template.
+pub struct HttpClient {
+    template: i32,
+}
+
+impl HttpClient {
+    pub fn new() -> Result<Self, Error> {
+        Self::new_with_timeouts(15_000_000, 15_000_000, 30_000_000)
+    }
+
+    /// Short-timeout client for background icon fetches. Icon transfers yield
+    /// to the queue manager and must not hold the network for long.
+    pub fn new_icon() -> Result<Self, Error> {
+        Self::new_with_timeouts(3_000_000, 3_000_000, 2_500_000)
+    }
+
+    fn new_with_timeouts(connect_us: u32, send_us: u32, recv_us: u32) -> Result<Self, Error> {
+        acquire_network_stack()?;
+        let mut agent = *b"pkgp/0.1\0";
+        let template = unsafe { sys::sceHttpCreateTemplate(agent.as_mut_ptr(), 1, 0) };
+        if template < 0 {
+            release_network_stack();
+            return Err(Error::Template(template));
+        }
+        unsafe {
             // These are best-effort: the PSP ignores unsupported options and
             // still applies the stack defaults.
             let _ = sys::sceHttpEnableRedirect(template);
-            let _ = sys::sceHttpSetConnectTimeOut(template, 15_000_000);
-            let _ = sys::sceHttpSetSendTimeOut(template, 15_000_000);
-            let _ = sys::sceHttpSetRecvTimeOut(template, 30_000_000);
+            let _ = sys::sceHttpSetConnectTimeOut(template, connect_us);
+            let _ = sys::sceHttpSetSendTimeOut(template, send_us);
+            let _ = sys::sceHttpSetRecvTimeOut(template, recv_us);
             let _ = sys::sceHttpSetResolveRetry(template, 2);
             let _ = sys::sceHttpSetResolveTimeOut(template, 10_000_000);
-
-            Ok(Self { template })
         }
+        Ok(Self { template })
     }
 
     fn wait_online(&self, should_cancel: &mut dyn FnMut() -> bool) -> Result<(), Error> {
@@ -414,15 +488,7 @@ impl Drop for HttpClient {
     fn drop(&mut self) {
         unsafe {
             sys::sceHttpDeleteTemplate(self.template);
-            sys::sceHttpEnd();
-            sys::sceNetApctlTerm();
-            sys::sceNetResolverTerm();
-            sys::sceNetInetTerm();
-            sys::sceNetTerm();
-            sys::sceUtilityUnloadNetModule(NetModule::NetHttp);
-            sys::sceUtilityUnloadNetModule(NetModule::NetParseUri);
-            sys::sceUtilityUnloadNetModule(NetModule::NetInet);
-            sys::sceUtilityUnloadNetModule(NetModule::NetCommon);
         }
+        release_network_stack();
     }
 }

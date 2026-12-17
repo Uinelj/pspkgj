@@ -6,6 +6,7 @@ extern crate alloc;
 mod app;
 mod font;
 mod http;
+mod icons;
 mod sysio;
 mod systemctrl;
 mod ui;

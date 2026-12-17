@@ -62,9 +62,9 @@ with **L/R**. It also shows a live queue status pill (`DL 43% EX 12.6M`,
 When an active transfer needs the room, the status pill takes priority and the
 count pill is hidden for that frame.
 
-The library keeps the animated list with colored region badges, a small cyan
-dot on rows that are queued, source/size details and button hints. It shows 14
-rows and supports:
+The library keeps the animated list with colored region badges, 14×14 cached
+game icons, a small cyan dot on rows that are queued, source/size details and
+button hints. It shows 14 rows and supports:
 
 - **Square** cycles sort order: Name A-Z, Name Z-A, Size small, Size large,
   Region, Title ID.
@@ -79,7 +79,7 @@ keys; Cross types a character (or activates `SPACE`/`DONE`), Square deletes
 the last character, Triangle clears the query, and Done returns to the
 filtered Library. Matching is a case-insensitive substring search over game
 names and title IDs, and combines with the active region filter and sort
-order. A live preview list shows the first matches.
+order. A live preview list shows the first matches with their cached icons.
 
 The **Queue** page lists each queued game with a colored status badge
 (`Queued`, `Download`, `Ready`, `Extract`, `Done`, `Failed`), name and byte
@@ -149,6 +149,43 @@ running. Completed rows remain in the queue until launched, removed or cleared.
 Wi-Fi uses the PSP's saved network connection through `sceNetApctl`. Only
 `http://` NPS links are supported at present. A queue run also creates the
 `ISO` and cache directories if they do not exist yet.
+
+### Cached game icons
+
+Icons are tiny 14×14 RGBA thumbnails shown in Library rows, Search previews
+and Queue rows. They are resolved lazily in this order:
+
+1. `cache/icons/<ID>.thumb` — canonical on-device cache.
+2. `icons/<ID>.thumb` or `icons/<ID>.png` — user-supplied offline icon pack.
+3. `PSP_GAME/ICON0.PNG` read directly from a local ISO 9660 image.
+4. Optional remote PNG: the first non-empty, non-`#` line of
+   `PSP/GAME/pkgp/icons.txt` is either a URL template containing `{id}` (or
+   `{title_id}`) or a base URL, in which case `<base>/<ID>.png` is fetched
+   over plain `http://`.
+
+`<ID>` is the title ID uppercased with hyphens omitted, so `NPEZ-00044` from
+an ISO volume descriptor and `NPEZ00044` from an NPS catalog share one icon
+cache entry. A `.thumb` file is 792 bytes: `PKGT`, width 14, height 14,
+version 1, reserved 0, then 14×14 RGBA pixels.
+
+The PC helper `tools/make_icon_pack.py` (requires Pillow) can build an
+offline `.thumb` pack from a NoPayStation `PSP_GAMES.tsv` by fetching PSN
+store cover art over HTTPS on the PC and writing `icons/<ID>.thumb`; copy that
+folder to `ms0:/PSP/GAME/pkgp/icons/`. No remote icon request is made unless
+`icons.txt` exists.
+
+PNG icons are decoded by the host-tested `png` module (non-interlaced,
+up to 384×384, max 256 KB, standard 8/16-bit RGBA/RGB/grayscale/indexed),
+box-filtered to 14×14 and cached on the Memory Stick. Decoding runs in a
+low-priority icon worker thread (priority 45 vs. 32 for the queue manager and
+extractor). While the download queue is active the icon worker does no new
+work and the UI only draws already-cached icons; new requests resume after the
+queue finishes. Queue and icon HTTP clients share one reference-counted PSP
+network stack, so a queue download can start without waiting for an in-flight
+icon request; the icon fetch also observes the queue-running flag to stop
+early. On PPSSPP's HLE HTTP implementation, `sceHttpSendRequest` may still block
+the emulated CPU while an icon response is being received, so queue/network
+concurrency should be verified on hardware.
 
 ### Controls
 
@@ -243,6 +280,12 @@ Smoke tests with the release build covered:
   partial packages; resuming extracts them without re-downloading.
 - Fresh memstick without `ISO/` or cache directories: queue creates the
   directories and completes synthetic PKG → ISO extraction.
+- Cached icons: local `icons/<ID>.png` pack decoding, optional remote
+  `icons.txt` PNG fetch, local ISO `PSP_GAME/ICON0.PNG` extraction, canonical
+  `NPEZ00044.thumb` cache creation, icons in Library/Search/Queue rows, and
+  queue downloads completing after an icon HTTP client has already been
+  created. `tools/make_icon_pack.py` was verified against PSN cover art for a
+  catalog entry and its 792-byte output matches the `.thumb` format.
 - Full NPS download, PKG → ISO repackaging (byte-identical to expected ISO),
   Range/resume handling, HTTP error handling, unknown-metadata fallback and
   the live NoPayStation catalog (2,463 lines, ~650 KB; 1,821 downloadable
@@ -269,25 +312,30 @@ during the network phase is best verified on a real PSP.
   ISO 9660 + PSP metadata readers.
 - `src/region.rs`, `src/nps.rs`, `src/download.rs` — title-ID region mapping,
   borrowed NoPayStation `PSP_GAMES.tsv` parser, and download paths / safe
-  filename stems / resume planning.
+  filename stems / canonical icon stems / resume planning.
+- `src/png.rs` — bounded PNG decoder and 14×14 box-filtered thumbnail/cache
+  format with host tests.
 - `src/aes.rs`, `src/lzrc.rs`, `src/pkg.rs`, `src/psar.rs` — PKG AES-CTR/CMAC
   handling, PSP AMCTRL cipher, LZRC decoder, PKG item reader, and streaming
   `EBOOT.PBP`/PSAR → ISO extraction.
 - `src/main.rs`, `src/app.rs`, `src/ui.rs`, `src/font.rs`, `src/sysio.rs`,
-  `src/systemctrl.rs`, `src/http.rs`, `src/worker.rs` — PSP entry point,
-  library/search/queue state machine and background manager, framebuffer UI
-  with procedural background/rounded cards/button glyphs, firmware PGF text
-  renderer with downsampled glyph cache and ASCII fallback, file I/O wrappers,
-  `SystemCtrlForUser` imports, the PSP HTTP Range client, and the extractor
-  thread wrapper.
+  `src/systemctrl.rs`, `src/http.rs`, `src/worker.rs`, `src/icons.rs` — PSP
+  entry point, library/search/queue state machine with background queue
+  manager, framebuffer UI with procedural background/rounded cards/button
+  glyphs, firmware PGF text renderer with downsampled glyph cache and ASCII
+  fallback, file I/O wrappers, `SystemCtrlForUser` imports, the PSP HTTP
+  Range client with shared network stack, the extractor thread wrapper, and
+  icon cache/worker support.
+- `tools/make_icon_pack.py` — PC helper that converts PSN store cover art
+  into pkgp `.thumb` icon packs (requires Pillow).
 - `tests/real_iso.rs` — host integration test using a formatted ISO image.
 
 ## Roadmap
 
-- Add cached cover-art/icon thumbnails. The NPS TSV has no icon URL, so a good
-  path is a lazy async thumbnail fetcher/cache on the Memory Stick (small raw
-  bitmap thumbnails drawn from the framebuffer), with offline icon-pack support
-  rather than blocking the UI on network images.
-- Support `https://` NPS links and additional catalog metadata.
-- Verify imports, ISO mount/launch, Wi-Fi, threading and performance on ARK-4
-  and other CFW variants on real hardware.
+- **Priority: real-hardware validation** on ARK-4: `SystemCtrlForUser` import
+  ABI, ISO launch path, Wi-Fi/APCTL timing, background queue and extractor
+  thread concurrency, shared reference-counted network stack, icon worker
+  priority, and Memory Stick throughput.
+- Support `https://` NPS links and additional catalog metadata; optionally add
+  a built-in online icon-pack update UI.
+- More icon polish (larger selected-cover view) and additional CFW variants.

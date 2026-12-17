@@ -14,9 +14,11 @@ use psp::sys;
 use pkgp::download::{self, ResumePlan};
 use pkgp::gameinfo::{self, GameInfo};
 use pkgp::nps;
+use pkgp::png::Thumb;
 use pkgp::region::Region;
 
 use crate::http::{self, HttpClient};
+use crate::icons::{self, IconRequest, IconStore};
 use crate::sysio::{self, File};
 use crate::systemctrl;
 use crate::ui::{self, Screen};
@@ -241,6 +243,7 @@ impl QueueItem {
 
 struct QueueShared {
     items: Vec<QueueItem>,
+    icons: IconStore,
     running: bool,
     next_id: u32,
     done_generation: u32,
@@ -251,6 +254,7 @@ impl QueueShared {
     const fn new() -> Self {
         Self {
             items: Vec::new(),
+            icons: IconStore::new(),
             running: false,
             next_id: 1,
             done_generation: 0,
@@ -268,13 +272,12 @@ static QUEUE_SPIN: AtomicBool = AtomicBool::new(false);
 static QUEUE_CANCEL: AtomicBool = AtomicBool::new(false);
 
 fn init_queue_sync() -> bool {
-    let id =
+    let queue_id =
         unsafe { sys::sceKernelCreateSema(b"pkgp_queue\0".as_ptr(), 0, 1, 1, ptr::null_mut()) };
-    if id.0 < 0 {
-        return false;
+    if queue_id.0 >= 0 {
+        QUEUE_SEMA.store(queue_id.0, Ordering::Release);
     }
-    QUEUE_SEMA.store(id.0, Ordering::Release);
-    true
+    queue_id.0 >= 0
 }
 
 fn lock_queue_raw() {
@@ -1045,6 +1048,16 @@ fn queued_index(queue: &[QueueItem], library: &Library, game: &Game) -> Option<u
     queue.iter().position(|item| item.title_id == title_id)
 }
 
+fn draw_icon_slot(screen: &Screen, x: usize, y: usize, thumb: Option<&Thumb>, tint: u32) {
+    let slot_y = y.saturating_sub(1);
+    if let Some(pixels) = thumb {
+        screen.draw_thumbnail(x, slot_y, pixels);
+    } else {
+        screen.fill_rounded_rect(x, slot_y, 14, 14, 3, ui::rgb(15, 31, 58));
+        screen.fill_circle(x as i32 + 7, slot_y as i32 + 7, 2, tint);
+    }
+}
+
 fn draw_library(
     screen: &Screen,
     library: &Library,
@@ -1057,6 +1070,7 @@ fn draw_library(
     region_filter: Option<Region>,
     sort: SortOrder,
     queue: &[QueueItem],
+    icons: &mut IconStore,
     queue_running: bool,
 ) {
     screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
@@ -1229,16 +1243,38 @@ fn draw_library(
                 row_bg,
             );
 
-            if queued_index(queue, library, game).is_some() {
-                screen.fill_circle(
-                    43,
-                    y as i32 + 6,
-                    2,
-                    ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 248, 255), anim_frame),
-                );
+            let is_queued = queued_index(queue, library, game).is_some();
+            let local_iso = if is_local {
+                Some(library.text(game.path))
+            } else {
+                None
+            };
+            let icon = game.title_id.and_then(|id| {
+                icons.get_or_request(
+                    library.text(id),
+                    library.storage_device,
+                    local_iso,
+                    !queue_running,
+                )
+            });
+            draw_icon_slot(
+                screen,
+                42,
+                y,
+                icon,
+                if is_local {
+                    ui::COLOR_LOCAL
+                } else {
+                    ui::COLOR_NPS
+                },
+            );
+            if is_queued {
+                let color = ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 248, 255), anim_frame);
+                screen.fill_circle(54, y as i32 + 9, 3, ui::rgb(10, 27, 58));
+                screen.fill_circle(54, y as i32 + 9, 2, color);
             }
 
-            let title_x = 48;
+            let title_x = 60;
             let size = human_size(game.size);
             let size_w = screen.text_width(&size);
             let size_x = ui::WIDTH.saturating_sub(16 + size_w);
@@ -1383,6 +1419,7 @@ fn draw_search(
     search_cursor: usize,
     anim_frame: u32,
     queue: &[QueueItem],
+    icons: &mut IconStore,
     queue_running: bool,
 ) {
     screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
@@ -1488,16 +1525,41 @@ fn draw_search(
         for (row, &index) in visible.iter().take(7).enumerate() {
             let game = &library.games[index];
             let y = 130 + row * LINE_H;
-            screen.text(20, y, game.region.code(), ui::COLOR_NPS, ui::COLOR_BG);
+            let is_local = matches!(game.source, Source::Local);
+            screen.text(16, y, game.region.code(), ui::COLOR_NPS, ui::COLOR_BG);
+            let local_iso = if is_local {
+                Some(library.text(game.path))
+            } else {
+                None
+            };
+            let icon = game.title_id.and_then(|id| {
+                icons.get_or_request(
+                    library.text(id),
+                    library.storage_device,
+                    local_iso,
+                    !queue_running,
+                )
+            });
+            draw_icon_slot(
+                screen,
+                38,
+                y,
+                icon,
+                if is_local {
+                    ui::COLOR_LOCAL
+                } else {
+                    ui::COLOR_NPS
+                },
+            );
             let size = human_size(game.size);
             let size_w = screen.text_width(&size);
             let size_x = ui::WIDTH.saturating_sub(20 + size_w);
             draw_truncated(
                 screen,
-                44,
+                58,
                 y,
                 library.text(game.name),
-                size_x.saturating_sub(50),
+                size_x.saturating_sub(64),
                 ui::COLOR_TEXT,
                 ui::COLOR_BG,
             );
@@ -1564,6 +1626,7 @@ fn draw_queue(
     selected: usize,
     scroll: usize,
     anim_frame: u32,
+    icons: &mut IconStore,
     queue_running: bool,
 ) {
     screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
@@ -1680,6 +1743,20 @@ fn draw_queue(
                 );
             }
 
+            let icon =
+                icons.get_or_request(&item.title_id, library.storage_device, None, !queue_running);
+            draw_icon_slot(
+                screen,
+                90,
+                y,
+                icon,
+                if item.status == QueueStatus::Done {
+                    ui::COLOR_LOCAL
+                } else {
+                    ui::COLOR_NPS
+                },
+            );
+
             let (right, right_color) = match item.status {
                 QueueStatus::Downloading => {
                     if item.total > 0 {
@@ -1702,7 +1779,7 @@ fn draw_queue(
             };
             let right_w = screen.text_width(&right);
             let right_x = ui::WIDTH.saturating_sub(16 + right_w);
-            let title_x = 92;
+            let title_x = 108;
             draw_truncated(
                 screen,
                 title_x,
@@ -2320,6 +2397,165 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
     0
 }
 
+enum IconOutcome {
+    Ready(Thumb),
+    Missing,
+    Retry,
+}
+
+fn fetch_remote_icon(
+    url: &str,
+    request: &IconRequest,
+    client: &mut Option<HttpClient>,
+) -> IconOutcome {
+    let storage = request.storage;
+    let title_id = request.key.as_str();
+    if with_queue(|q| q.running) {
+        return IconOutcome::Retry;
+    }
+    let cache_dir = icons::cache_dir(storage);
+    if !sysio::mkdir_all(&cache_dir) {
+        return IconOutcome::Missing;
+    }
+    let temp = icons::cache_temp_png_path(storage, title_id);
+    let _ = sysio::remove(&temp);
+    if client.is_none() {
+        match HttpClient::new_icon() {
+            Ok(new_client) => *client = Some(new_client),
+            Err(_) => {
+                return if with_queue(|q| q.running) {
+                    IconOutcome::Retry
+                } else {
+                    IconOutcome::Missing
+                };
+            }
+        }
+    }
+
+    let mut on_progress = |done: u64, _total: u64| -> bool {
+        done <= icons::MAX_PNG_BYTES as u64 && !with_queue(|q| q.running)
+    };
+    let mut should_cancel = || with_queue(|q| q.running);
+    let result = client
+        .as_ref()
+        .map(|c| c.download_to_file(url, &temp, 0, &mut on_progress, &mut should_cancel));
+
+    if !matches!(result, Some(Ok(()))) {
+        let _ = sysio::remove(&temp);
+        if with_queue(|q| q.running) {
+            return IconOutcome::Retry;
+        }
+        return IconOutcome::Missing;
+    }
+    let thumb = icons::load_remote_png_file(&temp);
+    let _ = sysio::remove(&temp);
+    match thumb {
+        Some(thumb) => {
+            icons::save_thumb_cache(storage, title_id, &thumb);
+            IconOutcome::Ready(thumb)
+        }
+        None => IconOutcome::Missing,
+    }
+}
+
+fn process_icon_request(request: &IconRequest, client: &mut Option<HttpClient>) -> IconOutcome {
+    let storage = request.storage;
+    let title_id = request.key.as_str();
+
+    if let Some(thumb) = icons::load_thumb_file(&icons::cache_thumb_path(storage, title_id)) {
+        return IconOutcome::Ready(thumb);
+    }
+    if let Some(thumb) = icons::load_thumb_file(&icons::pack_thumb_path(storage, title_id)) {
+        icons::save_thumb_cache(storage, title_id, &thumb);
+        return IconOutcome::Ready(thumb);
+    }
+    if let Some(thumb) = icons::load_pack_png(storage, title_id) {
+        icons::save_thumb_cache(storage, title_id, &thumb);
+        return IconOutcome::Ready(thumb);
+    }
+    if let Some(local_iso) = request.local_iso {
+        if let Some(thumb) = icons::load_iso_icon(local_iso.as_str()) {
+            icons::save_thumb_cache(storage, title_id, &thumb);
+            return IconOutcome::Ready(thumb);
+        }
+    }
+    if let Some(url) = icons::remote_icon_url(storage, title_id) {
+        return fetch_remote_icon(&url, request, client);
+    }
+    IconOutcome::Missing
+}
+
+/// Low-priority icon worker. It pauses while the download queue is active so
+/// downloads and ISO extraction keep the PSP CPU and network stack.
+unsafe extern "C" fn icon_worker_entry(_args: usize, _argp: *mut c_void) -> i32 {
+    let mut client: Option<HttpClient> = None;
+    loop {
+        if with_queue(|q| q.running) {
+            unsafe {
+                sys::sceKernelDelayThread(25_000);
+            }
+            continue;
+        }
+        let Some(request) = with_queue(|q| q.icons.pop_request()) else {
+            unsafe {
+                sys::sceKernelDelayThread(25_000);
+            }
+            continue;
+        };
+        if with_queue(|q| q.running) {
+            with_queue(|q| q.icons.requeue_front(request));
+            unsafe {
+                sys::sceKernelDelayThread(20_000);
+            }
+            continue;
+        }
+        match process_icon_request(&request, &mut client) {
+            IconOutcome::Ready(thumb) => {
+                let local_tried = request.local_iso.is_some();
+                with_queue(|q| q.icons.complete(request.key, Some(thumb), local_tried));
+            }
+            IconOutcome::Missing => {
+                let local_tried = request.local_iso.is_some();
+                with_queue(|q| q.icons.complete(request.key, None, local_tried));
+            }
+            IconOutcome::Retry => {
+                with_queue(|q| q.icons.requeue_front(request));
+                unsafe {
+                    sys::sceKernelDelayThread(20_000);
+                }
+                continue;
+            }
+        }
+        unsafe {
+            sys::sceKernelDelayThread(5_000);
+        }
+    }
+}
+
+fn spawn_icon_worker() -> bool {
+    let id = unsafe {
+        sys::sceKernelCreateThread(
+            b"pkgp_icons\0".as_ptr(),
+            icon_worker_entry,
+            45,
+            0x20000,
+            sys::ThreadAttributes::USER | sys::ThreadAttributes::VFPU,
+            ptr::null_mut(),
+        )
+    };
+    if id.0 < 0 {
+        return false;
+    }
+    let started = unsafe { sys::sceKernelStartThread(id, 0, ptr::null_mut()) };
+    if started < 0 {
+        unsafe {
+            sys::sceKernelDeleteThread(id);
+        }
+        return false;
+    }
+    true
+}
+
 fn just_pressed(now: sys::CtrlButtons, prev: sys::CtrlButtons, button: sys::CtrlButtons) -> bool {
     now.contains(button) && !prev.contains(button)
 }
@@ -2445,6 +2681,8 @@ pub fn run() {
 
     let screen = Screen::new();
     let mut library = load_library();
+    with_queue(|q| q.storage_device = library.storage_device);
+    spawn_icon_worker();
     let mut query = String::new();
     let mut region_filter: Option<Region> = None;
     let mut sort = SortOrder::NameAsc;
@@ -2551,6 +2789,7 @@ pub fn run() {
                             &mut scroll,
                             &mut highlight_fp,
                         );
+                        with_queue(|q| q.icons.retry_missing());
                         changed = true;
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
@@ -2827,6 +3066,7 @@ pub fn run() {
                 &mut scroll,
                 &mut highlight_fp,
             );
+            with_queue(|q| q.icons.retry_missing());
             changed = true;
         }
 
@@ -2860,8 +3100,13 @@ pub fn run() {
             match &state {
                 State::Normal => {
                     let queue_lock = QueueLock::acquire();
-                    let queue = queue_lock.get();
-                    let queue_running = queue.running;
+                    let QueueShared {
+                        items,
+                        icons,
+                        running,
+                        ..
+                    } = queue_lock.get();
+                    let queue_running = *running;
                     match page {
                         Page::Library => draw_library(
                             &screen,
@@ -2874,7 +3119,8 @@ pub fn run() {
                             &query,
                             region_filter,
                             sort,
-                            &queue.items,
+                            items,
+                            icons,
                             queue_running,
                         ),
                         Page::Search => draw_search(
@@ -2884,16 +3130,18 @@ pub fn run() {
                             &query,
                             search_cursor,
                             anim_frame,
-                            &queue.items,
+                            items,
+                            icons,
                             queue_running,
                         ),
                         Page::Queue => draw_queue(
                             &screen,
                             &library,
-                            &queue.items,
+                            items,
                             queue_selected,
                             queue_scroll,
                             anim_frame,
+                            icons,
                             queue_running,
                         ),
                     }
