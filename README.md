@@ -127,10 +127,14 @@ Wi-Fi uses the PSP's saved network connection through `sceNetApctl`. Only
 | Triangle | Rescan local ISOs and the NPS index |
 | Home | Exit (registered exit callback) |
 
+On the list: an NPS entry has an `NPS` badge and now says `Download` in the footer; a local ISO says `Launch`.
+
 On a launch failure or download/extraction problem screen, pressing Cross,
 Circle, Triangle or Start returns to the list. The error screen shows the
 failure message and game name; a local launch failure shows the error code in
-hex.
+hex. D-pad directions repeat while held (after a short initial delay). In
+PPSSPP's default keyboard layout, PSP Cross is **Z** and Circle is **X**; the
+`X` in the footer denotes the PSP Cross button glyph, not the keyboard X key.
 
 For uncompressed ISO images, pkgp reads the title and title ID from the
 image's `PARAM.SFO` and volume descriptor, shows the region derived from the

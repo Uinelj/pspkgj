@@ -1198,6 +1198,54 @@ fn just_pressed(now: sys::CtrlButtons, prev: sys::CtrlButtons, button: sys::Ctrl
     now.contains(button) && !prev.contains(button)
 }
 
+struct NavRepeat {
+    active: u32,
+    started: i64,
+    next_repeat: i64,
+}
+
+impl NavRepeat {
+    fn new() -> Self {
+        Self {
+            active: 0,
+            started: 0,
+            next_repeat: 0,
+        }
+    }
+
+    fn pressed(
+        &mut self,
+        now: sys::CtrlButtons,
+        prev: sys::CtrlButtons,
+        button: sys::CtrlButtons,
+        time: i64,
+    ) -> bool {
+        let mask = button.bits();
+        if !now.contains(button) {
+            if self.active == mask {
+                self.active = 0;
+            }
+            return false;
+        }
+        if !prev.contains(button) {
+            self.active = mask;
+            self.started = time;
+            self.next_repeat = time + 400_000;
+            return true;
+        }
+        if self.active == mask && time >= self.next_repeat {
+            let interval = if time.saturating_sub(self.started) >= 2_000_000 {
+                35_000
+            } else {
+                75_000
+            };
+            self.next_repeat = time + interval;
+            return true;
+        }
+        false
+    }
+}
+
 pub fn run() {
     unsafe {
         sys::sceCtrlSetSamplingCycle(0);
@@ -1214,9 +1262,11 @@ pub fn run() {
     let mut redraw = true;
     let mut anim_frame: u32 = 0;
     let mut highlight_fp: i32 = 0;
+    let mut nav_repeat = NavRepeat::new();
 
     loop {
         let now = read_buttons();
+        let time = now_us();
         let mut changed = false;
 
         if !matches!(&state, State::List) {
@@ -1229,20 +1279,23 @@ pub fn run() {
                 changed = true;
             }
         } else {
-            if just_pressed(now, prev, sys::CtrlButtons::UP) && selected > 0 {
+            if nav_repeat.pressed(now, prev, sys::CtrlButtons::UP, time) && selected > 0 {
                 selected -= 1;
                 changed = true;
             }
-            if just_pressed(now, prev, sys::CtrlButtons::DOWN) && selected + 1 < library.games.len()
+            if nav_repeat.pressed(now, prev, sys::CtrlButtons::DOWN, time)
+                && selected + 1 < library.games.len()
             {
                 selected += 1;
                 changed = true;
             }
-            if just_pressed(now, prev, sys::CtrlButtons::LEFT) {
+            if nav_repeat.pressed(now, prev, sys::CtrlButtons::LEFT, time) {
                 selected = selected.saturating_sub(VISIBLE_ROWS);
                 changed = true;
             }
-            if just_pressed(now, prev, sys::CtrlButtons::RIGHT) && !library.games.is_empty() {
+            if nav_repeat.pressed(now, prev, sys::CtrlButtons::RIGHT, time)
+                && !library.games.is_empty()
+            {
                 let next = selected.saturating_add(VISIBLE_ROWS);
                 selected = if next < library.games.len() {
                     next
