@@ -215,6 +215,49 @@ impl Screen {
         }
     }
 
+    pub fn displayed_ptr(&self) -> *const u8 {
+        self.displayed.get() as *const u8
+    }
+
+    /// Points the GE draw buffer at the currently displayed VRAM buffer.
+    ///
+    /// The firmware on-screen keyboard renders its overlay with PPGe/GE
+    /// commands, which target the GE framebuffer rather than our software
+    /// back buffer. Queue a tiny raw GE display list once before opening the
+    /// dialog so those overlays land in the visible VRAM buffer.
+    pub fn prepare_dialog_overlay(&self) {
+        #[repr(align(16))]
+        struct GeList([u32; 8]);
+
+        let map =
+            |command: sys::GeCommand, value: u32| ((command as u32) << 24) | (value & 0x00ff_ffff);
+        let fb = self.displayed.get() as u32;
+        let mut list = GeList([0; 8]);
+        list.0[0] = map(
+            sys::GeCommand::FramebufPixFormat,
+            sys::DisplayPixelFormat::Psm8888 as u32,
+        );
+        list.0[1] = map(sys::GeCommand::FrameBufPtr, fb);
+        list.0[2] = map(
+            sys::GeCommand::FrameBufWidth,
+            ((fb & 0xff00_0000) >> 8) | STRIDE as u32,
+        );
+        list.0[3] = map(sys::GeCommand::Finish, 0);
+        list.0[4] = map(sys::GeCommand::End, 0);
+        list.0[5] = map(sys::GeCommand::Nop, 0);
+        unsafe {
+            let id = sys::sceGeListEnQueue(
+                list.0.as_ptr() as *const core::ffi::c_void,
+                core::ptr::null_mut(),
+                -1,
+                core::ptr::null_mut(),
+            );
+            if id >= 0 {
+                sys::sceGeListSync(id, 0);
+            }
+        }
+    }
+
     pub fn draw_background(&self, scroll: usize, frame: u32) {
         let fb = self.fb_ptr();
         let shift = scroll % WIDTH;
@@ -302,8 +345,12 @@ impl Screen {
             if py_abs >= HEIGHT {
                 break;
             }
+            let inset = rounded_inset(py, SIZE, 3);
             let row = unsafe { self.fb_ptr().add(py_abs * STRIDE) };
             for px in 0..SIZE {
+                if px < inset || px >= SIZE - inset {
+                    continue;
+                }
                 let px_abs = x + px;
                 if px_abs >= WIDTH {
                     break;

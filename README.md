@@ -57,14 +57,39 @@ Fonts are rendered at 2/3 of the firmware glyph size (~12 px), so 14 rows fit
 on screen while Japanese text remains readable.
 
 The top bar has three pages — **Library**, **Search** and **Queue** — switched
-with **L/R**. It also shows a live queue status pill (`DL 43% EX 12.6M`,
-`EX 12.6M`, `2 pending`, `2 done`, `Cancelling...`) and the local/NPS counts.
-When an active transfer needs the room, the status pill takes priority and the
-count pill is hidden for that frame.
+with **L/R**. It uses gradient active-tab pills, a live queue status pill
+(`DL 43% EX 12.6M`, `EX 12.6M`, `2 pending`, `2 done`, `Cancelling...`) with
+a pulsing status dot, and bordered local/NPS counts. When an active transfer
+needs the room, the status pill takes priority and the count pill is hidden
+for that frame.
+
+The UX is built around immediate, legible feedback:
+
+- **Animated selection**: Library and Queue selection bars ease smoothly
+  between rows with a moving sheen and pulsing accent; the Library page and
+  Queue page both preserve scroll context.
+- **Compact filter chips**: Region and Sort values sit in subtle rounded pills
+  with highlighted values; Queue shows `Queue`, `Done` and `Failed` chips plus
+  a pending count.
+- **Action toasts**: non-destructive actions confirm in a temporary footer
+  pill (sort/region changes, queued/removed items, rescans, Keyboard entry,
+  search cleared, queue started/cancelled, cleared finished items, and newly
+  completed ISOs).
+- **Rich empty states**: a centered disc tile with a clear heading and next
+  steps replaces bare text for empty libraries, filters, search results and
+  queue.
+- **Live queue feedback**: the top-bar dot pulses, Queue rows get a thin
+  colored progress meter (a filled bar for downloads, a sliding segment while
+  extracting), and completed ISOs reload the Library with a confirmation toast.
+- **Rounded icon tiles**: 14×14 cached thumbnails/clipped rounded image slots
+  with a subtle frame and a gradient placeholder glyph.
+- **Contextual footer hints**: unavailable actions (e.g. Circle Search when no
+  query, Square Remove on an active item) dim, and Circle opens Search from a
+  filtered Library.
 
 The library keeps the animated list with colored region badges, 14×14 cached
-game icons, a small cyan dot on rows that are queued, source/size details and
-button hints. It shows 14 rows and supports:
+game icons, a queued status pip, source/size details and button hints. It
+shows 14 rows and supports:
 
 - **Square** cycles sort order: Name A-Z, Name Z-A, Size small, Size large,
   Region, Title ID.
@@ -73,21 +98,39 @@ button hints. It shows 14 rows and supports:
 - **Cross** on a local ISO launches it; on an NPS entry it adds/removes the
   game from the download queue (unless that queued entry is actively
   downloading/extracting).
+- **Circle** opens the Search page when a search query is active.
 
-The **Search** page has a compact on-screen 8×5 keyboard. D-pad moves between
-keys; Cross types a character (or activates `SPACE`/`DONE`), Square deletes
-the last character, Triangle clears the query, and Done returns to the
-filtered Library. Matching is a case-insensitive substring search over game
-names and title IDs, and combines with the active region filter and sort
-order. A live preview list shows the first matches with their cached icons.
+The **Search** page uses the real PSP system keyboard (`sceUtilityOsk`, not
+a custom grid). It shows a prominent search query card with a magnifier,
+current query/placeholder, needs-attention pulse and live match count, followed
+by a full-width preview of up to 13 results with the same region badges and
+cached icons as the Library.
+
+- **Cross** opens the PSP on-screen keyboard prefilled with the current query.
+  The firmware keyboard provides language switching (L/R), Shift (Select),
+  Space (Square), Delete (Circle), Finish (Start) and native button glyphs.
+  On confirmation the query is applied, the view rebuilds, and pkgp returns to
+  the filtered Library with a `Search: ...` toast.
+- **Square** clears the query immediately.
+- **Triangle** rescans the library/index using the current query.
+- **Circle** returns to the Library.
+
+Query matching is a case-insensitive substring search over game names and
+title IDs, combined with the active region filter and sort order. The OSK
+follows the console's system language parameter (with firmware language
+switching still available), accepts up to 32 characters, and preserves the
+initial query when cancelled. If `sceUtilityOskInitStart` fails, pkgp stays on
+the Search page and shows a `PSP keyboard unavailable` toast rather than
+losing input.
 
 The **Queue** page lists each queued game with a colored status badge
-(`Queued`, `Download`, `Ready`, `Extract`, `Done`, `Failed`), name and byte
-size or percentage/bytes. The selected row's details (or its error message)
-are shown in the footer. **Cross** launches a completed ISO or starts/resumes
-an idle queue; **Square** removes a queued/done/failed item; **Triangle**
-clears done and failed entries; **Circle** cancels active background
-transfers, or returns to the Library when the queue is idle.
+(`Queued`, `Download`, `Ready`, `Extract`, `Done`, `Failed`), cached icon,
+name and byte size or percentage/bytes, plus the inline activity meter. The
+selected row's details (or its error message) are shown in the footer.
+**Cross** launches a completed ISO or starts/resumes an idle queue; **Square**
+removes a queued/done/failed item; **Triangle** clears done and failed entries;
+**Circle** cancels active background transfers, or returns to the Library when
+the queue is idle.
 
 Put `.iso` images in `ms0:/ISO` (or `ef0:/ISO`); subdirectories are scanned up
 to four levels deep. Start **pkgp** from the PSP's Game menu.
@@ -191,13 +234,14 @@ concurrency should be verified on hardware.
 
 | Button | Library | Search | Queue |
 | --- | --- | --- | --- |
-| D-Pad Up / Down | Move selection | Move keyboard cursor | Move selection |
-| D-Pad Left / Right | Move one page | Move keyboard cursor | Move one page |
-| Cross | Launch local ISO / toggle NPS queue | Type selected key | Launch Done item / Start or resume idle queue |
-| Circle | — | Return to Library | Cancel active queue, or return to Library |
-| Square | Cycle sort order | Delete last character | Remove selected non-active item |
-| Triangle | Rescan library | Clear query | Clear Done and Failed items |
+| D-Pad Up / Down | Move selection | Move OSK cursor (while OSK open) | Move selection |
+| D-Pad Left / Right | Move one page | Move OSK cursor (while OSK open) | Move one page |
+| Cross | Launch local ISO / toggle NPS queue | Open PSP system keyboard | Launch Done item / Start or resume idle queue |
+| Circle | Open Search when query active | Return to Library | Cancel active queue, or return to Library |
+| Square | Cycle sort order | Clear query | Remove selected non-active item |
+| Triangle | Rescan library | Rescan library/index | Clear Done and Failed items |
 | Select | Cycle region filter | — | — |
+| Start | — | Finish while OSK is open | — |
 | L / R | Switch pages (Library / Search / Queue) | Same | Same |
 | Home | Exit (registered exit callback) | Same | Same |
 
@@ -268,8 +312,15 @@ Smoke tests with the release build covered:
 
 - Combined local ISO + NPS list, compact 14-row dense layout, headers/counts,
   selection, sliding highlight, region filters and all sort modes.
-- Search page keyboard navigation, live name/title-ID filtering, delete/clear
-  and Done returning to the filtered Library.
+- Search with the native PSP system keyboard (`sceUtilityOsk`): opened via
+  Cross, navigated/typed with the firmware OSK, confirmed via its Finish
+  action, returned to the filtered Library with a query toast, empty-state
+  rendering, Square clear, and Circle-to-Search from a filtered Library.
+  PPSSPP's Vulkan backend rendered the HLE OSK overlay; the software backend
+  did not display the PPGe overlay in this smoke setup.
+- UX polish smoke pass: filter chips, action toasts, queue inline progress
+  bars, queue highlight slides, search result icons/zebra rows, empty states,
+  and contextual footer hints.
 - Multi-select queueing with Cross, automatic background start, live top-bar
   status (`DL %`, `EX bytes`, pending/done), auto-reload when ISOs complete,
   queue removal/clearing and launching Done rows (to the emulator's launch
@@ -296,6 +347,12 @@ Smoke tests with the release build covered:
   table defaults to offset 0. PBP-only demos (such as `NPHG00005`) contain no
   `NPUMDIMG` PSAR and cannot be repackaged into an ISO.
 
+PPSSPP's HLE OSK overlay was verified with the Vulkan backend; the software
+renderer used for fast animation tests did not display the PPGe textured OSK
+dialog in this setup. On hardware, pkgp points the GE framebuffer at the
+currently displayed VRAM buffer before opening the OSK so firmware PPGe draws
+land on top of pkgp's software framebuffer.
+
 PPSSPP cannot validate the final ISO mount step yet: when
 `sctrlKernelLoadExecVSHWithApitype` is called from a homebrew (rather than from
 VSH), PPSSPP 2.0 routes the passed image path to `sceKernelLoadExec`, which
@@ -318,14 +375,16 @@ during the network phase is best verified on a real PSP.
 - `src/aes.rs`, `src/lzrc.rs`, `src/pkg.rs`, `src/psar.rs` — PKG AES-CTR/CMAC
   handling, PSP AMCTRL cipher, LZRC decoder, PKG item reader, and streaming
   `EBOOT.PBP`/PSAR → ISO extraction.
-- `src/main.rs`, `src/app.rs`, `src/ui.rs`, `src/font.rs`, `src/sysio.rs`,
-  `src/systemctrl.rs`, `src/http.rs`, `src/worker.rs`, `src/icons.rs` — PSP
-  entry point, library/search/queue state machine with background queue
-  manager, framebuffer UI with procedural background/rounded cards/button
-  glyphs, firmware PGF text renderer with downsampled glyph cache and ASCII
-  fallback, file I/O wrappers, `SystemCtrlForUser` imports, the PSP HTTP
-  Range client with shared network stack, the extractor thread wrapper, and
-  icon cache/worker support.
+- `src/main.rs`, `src/app.rs`, `src/ui.rs`, `src/font.rs`, `src/osk.rs`,
+  `src/sysio.rs`, `src/systemctrl.rs`, `src/http.rs`, `src/worker.rs`,
+  `src/icons.rs` — PSP entry point, library/search/queue state machine with
+  background queue manager, polished framebuffer UI (chips, toasts, empty
+  states, sliding highlights, inline progress) with procedural
+  background/rounded cards/button glyphs, firmware PGF text renderer with
+  downsampled glyph cache and ASCII fallback, native `sceUtilityOsk` keyboard
+  wrapper, file I/O wrappers, `SystemCtrlForUser` imports, the PSP HTTP Range
+  client with shared network stack, the extractor thread wrapper, and icon
+  cache/worker support.
 - `tools/make_icon_pack.py` — PC helper that converts PSN store cover art
   into pkgp `.thumb` icon packs (requires Pillow).
 - `tests/real_iso.rs` — host integration test using a formatted ISO image.

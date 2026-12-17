@@ -19,6 +19,7 @@ use pkgp::region::Region;
 
 use crate::http::{self, HttpClient};
 use crate::icons::{self, IconRequest, IconStore};
+use crate::osk::{self, OskOutcome};
 use crate::sysio::{self, File};
 use crate::systemctrl;
 use crate::ui::{self, Screen};
@@ -763,14 +764,23 @@ fn draw_logo(screen: &Screen, x: usize, y: usize) {
 fn draw_tab(screen: &Screen, x: usize, y: usize, label: &str, active: bool) -> usize {
     let width = screen.text_width(label);
     if active {
-        screen.fill_rounded_rect_alpha(
+        screen.fill_rounded_rect_gradient(
             x.saturating_sub(4),
-            y.saturating_sub(1),
+            1,
             width + 8,
             17,
             5,
-            ui::rgb(36, 92, 170),
-            210,
+            ui::rgb(58, 140, 240),
+            ui::rgb(26, 78, 172),
+        );
+        screen.fill_rounded_rect_alpha(
+            x.saturating_sub(2),
+            2,
+            width + 4,
+            2,
+            1,
+            ui::rgb(255, 255, 255),
+            38,
         );
         screen.text(x, y, label, ui::COLOR_TEXT, ui::COLOR_HEADER);
     } else {
@@ -843,6 +853,7 @@ fn draw_header(
     library: &Library,
     queue: &[QueueItem],
     queue_running: bool,
+    anim_frame: u32,
 ) {
     screen.fill_rect_alpha(0, 0, ui::WIDTH, HEADER_H, ui::rgb(3, 10, 24), 172);
     screen.fill_rect_alpha(0, HEADER_H - 1, ui::WIDTH, 1, ui::rgb(112, 178, 245), 95);
@@ -890,8 +901,18 @@ fn draw_header(
             (status_w, ui::WIDTH.saturating_sub(8 + status_w))
         };
         if status_w >= 24 {
-            screen.fill_rounded_rect_alpha(status_x, 2, status_w, 16, 8, ui::rgb(4, 12, 26), 195);
-            screen.fill_circle(status_x as i32 + 6, 10, 2, status_color);
+            screen.fill_rounded_rect_alpha(status_x, 2, status_w, 16, 8, ui::rgb(20, 44, 80), 210);
+            screen.fill_rounded_rect_alpha(
+                status_x + 1,
+                3,
+                status_w - 2,
+                14,
+                7,
+                ui::rgb(4, 12, 26),
+                210,
+            );
+            let pulse = ui::pulse_color(status_color, ui::rgb(236, 248, 255), anim_frame);
+            screen.fill_circle(status_x as i32 + 6, 10, 2, pulse);
             draw_truncated(
                 screen,
                 status_x + 11,
@@ -911,8 +932,17 @@ fn draw_header(
             count_pill_w,
             16,
             8,
+            ui::rgb(20, 44, 80),
+            210,
+        );
+        screen.fill_rounded_rect_alpha(
+            count_pill_x + 1,
+            3,
+            count_pill_w - 2,
+            14,
+            7,
             ui::rgb(4, 12, 26),
-            195,
+            210,
         );
         screen.fill_circle(
             count_pill_x as i32 + 8,
@@ -928,6 +958,24 @@ fn draw_header(
     }
 }
 
+fn draw_filter_chip(
+    screen: &Screen,
+    x: usize,
+    y: usize,
+    label: &str,
+    value: &str,
+    value_color: u32,
+) -> usize {
+    let label_w = screen.text_width(label);
+    let value_w = screen.text_width(value);
+    let width = 11 + label_w + 4 + value_w + 6;
+    screen.fill_rounded_rect_alpha(x, y, width, 12, 4, ui::rgb(16, 36, 68), 170);
+    screen.fill_rect_alpha(x + 1, y + 2, width - 2, 1, ui::rgb(255, 255, 255), 12);
+    screen.text(x + 6, y, label, ui::COLOR_DIM, ui::COLOR_BG);
+    screen.text(x + 6 + label_w + 4, y, value, value_color, ui::COLOR_BG);
+    x + width
+}
+
 fn draw_filter_bar(
     screen: &Screen,
     page: Page,
@@ -939,7 +987,7 @@ fn draw_filter_bar(
 ) {
     screen.fill_rect_alpha(0, BAR_Y, ui::WIDTH, BAR_H, ui::rgb(3, 10, 24), 98);
     let y = BAR_Y;
-    let right = match page {
+    match page {
         Page::Queue => {
             let done = queue
                 .iter()
@@ -949,82 +997,77 @@ fn draw_filter_bar(
                 .iter()
                 .filter(|item| item.status == QueueStatus::Failed)
                 .count();
-            let pending = queue.len().saturating_sub(done + failed);
-            let left = format!("Queue {}   Done {}   Failed {}", queue.len(), done, failed);
-            let right = format!("{} pending", pending);
+            let pending = queue
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item.status,
+                        QueueStatus::Queued
+                            | QueueStatus::Ready
+                            | QueueStatus::Downloading
+                            | QueueStatus::Extracting
+                    )
+                })
+                .count();
+            let mut x = 10;
+            let queue_count = format!("{}", queue.len());
+            let done_count = format!("{done}");
+            let failed_count = format!("{failed}");
+            x = draw_filter_chip(screen, x, y, "Queue", &queue_count, ui::COLOR_ACCENT) + 5;
+            x = draw_filter_chip(screen, x, y, "Done", &done_count, ui::COLOR_LOCAL) + 5;
+            let _ = draw_filter_chip(screen, x, y, "Failed", &failed_count, ui::COLOR_WARN);
+            let right = format!("{pending} pending");
             let right_w = screen.text_width(&right);
-            draw_truncated(
-                screen,
-                10,
-                y,
-                &left,
-                ui::WIDTH.saturating_sub(20 + right_w + 12),
-                ui::COLOR_TEXT,
-                ui::COLOR_BG,
-            );
             screen.text(
-                ui::WIDTH.saturating_sub(10 + right_w),
+                ui::WIDTH.saturating_sub(12 + right_w),
                 y,
                 &right,
-                ui::COLOR_DIM,
+                if pending > 0 {
+                    ui::COLOR_ACCENT
+                } else {
+                    ui::COLOR_DIM
+                },
                 ui::COLOR_BG,
             );
-            return;
         }
-        Page::Search => {
-            let left = format!(
-                "Region: {}   Sort: {}",
-                region_filter_label(region_filter),
-                sort.label()
-            );
-            draw_truncated(
+        Page::Library | Page::Search => {
+            let mut x = 10;
+            x = draw_filter_chip(
                 screen,
-                10,
+                x,
                 y,
-                &left,
-                ui::WIDTH - 20,
-                ui::COLOR_TEXT,
-                ui::COLOR_BG,
-            );
-            return;
-        }
-        Page::Library => {
-            if query.is_empty() {
-                format!("{} shown", visible_len)
+                "Region",
+                region_filter_label(region_filter),
+                ui::COLOR_ACCENT,
+            ) + 5;
+            x = draw_filter_chip(screen, x, y, "Sort", sort.label(), ui::rgb(190, 224, 255));
+
+            let right = if page == Page::Search {
+                String::new()
+            } else if query.is_empty() {
+                format!("{visible_len} shown")
             } else {
-                format!("Search: {}  ({} shown)", query, visible_len)
+                format!("Search: {query}  ({visible_len} shown)")
+            };
+            if !right.is_empty() {
+                let max_right = ui::WIDTH.saturating_sub(20 + x);
+                let right_w = screen.text_width(&right);
+                let right_x = ui::WIDTH.saturating_sub(12 + right_w.min(max_right));
+                if right_w <= max_right {
+                    screen.text(right_x, y, &right, ui::COLOR_DIM, ui::COLOR_BG);
+                } else {
+                    draw_truncated(
+                        screen,
+                        right_x,
+                        y,
+                        &right,
+                        max_right,
+                        ui::COLOR_DIM,
+                        ui::COLOR_BG,
+                    );
+                }
             }
         }
-    };
-    let left = format!(
-        "Region: {}   Sort: {}",
-        region_filter_label(region_filter),
-        sort.label()
-    );
-    let max_right = 226usize;
-    let right_w = screen.text_width(&right);
-    let right_x = ui::WIDTH.saturating_sub(10 + right_w.min(max_right));
-    draw_truncated(
-        screen,
-        10,
-        y,
-        &left,
-        right_x.saturating_sub(18),
-        ui::COLOR_TEXT,
-        ui::COLOR_BG,
-    );
-    if right_w <= max_right {
-        screen.text(right_x, y, &right, ui::COLOR_DIM, ui::COLOR_BG);
-    } else {
-        draw_truncated(
-            screen,
-            right_x,
-            y,
-            &right,
-            max_right,
-            ui::COLOR_DIM,
-            ui::COLOR_BG,
-        );
     }
 }
 
@@ -1043,18 +1086,155 @@ fn draw_footer_bg(screen: &Screen) {
 const DETAIL_Y: usize = 236;
 const CONTROLS_Y: usize = 251;
 
+struct Toast {
+    text: String,
+    color: u32,
+    until: i64,
+}
+
+fn set_toast(slot: &mut Option<Toast>, text: String, color: u32) {
+    *slot = Some(Toast {
+        text,
+        color,
+        until: now_us() + 1_700_000,
+    });
+}
+
+fn draw_toast_line(screen: &Screen, toast: &Toast) {
+    let max_text = ui::WIDTH.saturating_sub(44);
+    let text_w = screen.text_width(&toast.text).min(max_text);
+    let pill_w = (text_w + 28).min(ui::WIDTH - 20);
+    screen.fill_rounded_rect_gradient(
+        10,
+        DETAIL_Y - 1,
+        pill_w,
+        15,
+        5,
+        ui::rgb(26, 62, 118),
+        ui::rgb(13, 32, 68),
+    );
+    screen.fill_circle(16, DETAIL_Y as i32 + 6, 2, toast.color);
+    draw_truncated(
+        screen,
+        22,
+        DETAIL_Y,
+        &toast.text,
+        max_text,
+        ui::COLOR_TEXT,
+        ui::COLOR_FOOTER,
+    );
+}
+
+fn draw_centered(screen: &Screen, y: usize, text: &str, fg: u32, max_width: usize, bg: u32) {
+    let width = screen.text_width(text).min(max_width);
+    let x = ui::WIDTH.saturating_sub(width) / 2;
+    draw_truncated(screen, x, y, text, max_width, fg, bg);
+}
+
+fn draw_empty_state(screen: &Screen, title: &str, detail1: &str, detail2: &str, accent: u32) {
+    let tile_x = ui::WIDTH / 2 - 18;
+    let tile_y = 58;
+    screen.fill_rounded_rect_alpha(tile_x - 2, tile_y - 2, 40, 40, 10, accent, 24);
+    screen.fill_rounded_rect_gradient(
+        tile_x,
+        tile_y,
+        36,
+        36,
+        9,
+        ui::rgb(52, 126, 224),
+        ui::rgb(22, 56, 116),
+    );
+    screen.fill_circle(
+        tile_x as i32 + 18,
+        tile_y as i32 + 18,
+        10,
+        ui::rgb(226, 244, 255),
+    );
+    screen.fill_circle(
+        tile_x as i32 + 18,
+        tile_y as i32 + 18,
+        6,
+        ui::rgb(28, 76, 150),
+    );
+    screen.fill_circle(
+        tile_x as i32 + 18,
+        tile_y as i32 + 18,
+        2,
+        ui::rgb(226, 244, 255),
+    );
+    screen.fill_circle(
+        tile_x as i32 + 12,
+        tile_y as i32 + 12,
+        1,
+        ui::rgb(255, 255, 255),
+    );
+    draw_centered(
+        screen,
+        108,
+        title,
+        ui::COLOR_TEXT,
+        ui::WIDTH - 60,
+        ui::COLOR_BG,
+    );
+    draw_centered(
+        screen,
+        134,
+        detail1,
+        ui::COLOR_DIM,
+        ui::WIDTH - 54,
+        ui::COLOR_BG,
+    );
+    if !detail2.is_empty() {
+        draw_centered(
+            screen,
+            154,
+            detail2,
+            ui::COLOR_DIM,
+            ui::WIDTH - 54,
+            ui::COLOR_BG,
+        );
+    }
+}
+
+fn animate_row_highlight(current: i32, target: i32) -> i32 {
+    let diff = target - current;
+    if diff == 0 {
+        return current;
+    }
+    if diff.abs() > 64 {
+        return target;
+    }
+    let mag = diff.abs();
+    let step = (mag / 2).clamp(1, 6).min(mag);
+    current + step * diff.signum()
+}
+
 fn queued_index(queue: &[QueueItem], library: &Library, game: &Game) -> Option<usize> {
     let title_id = game.title_id.map(|id| library.text(id))?;
     queue.iter().position(|item| item.title_id == title_id)
 }
 
+fn queued_status(queue: &[QueueItem], library: &Library, game: &Game) -> Option<QueueStatus> {
+    queued_index(queue, library, game).map(|index| queue[index].status)
+}
+
+fn status_removable(status: QueueStatus) -> bool {
+    matches!(
+        status,
+        QueueStatus::Queued | QueueStatus::Done | QueueStatus::Failed
+    )
+}
+
 fn draw_icon_slot(screen: &Screen, x: usize, y: usize, thumb: Option<&Thumb>, tint: u32) {
     let slot_y = y.saturating_sub(1);
+    screen.fill_rounded_rect_alpha(x, slot_y, 14, 14, 3, ui::rgb(30, 60, 104), 190);
+    screen.fill_rounded_rect(x + 1, slot_y + 1, 12, 12, 2, ui::rgb(9, 21, 43));
     if let Some(pixels) = thumb {
         screen.draw_thumbnail(x, slot_y, pixels);
     } else {
-        screen.fill_rounded_rect(x, slot_y, 14, 14, 3, ui::rgb(15, 31, 58));
-        screen.fill_circle(x as i32 + 7, slot_y as i32 + 7, 2, tint);
+        let top = ui::lerp_color(ui::rgb(42, 86, 148), tint, 105, 255);
+        screen.fill_rounded_rect_gradient(x + 3, slot_y + 3, 8, 8, 2, top, ui::rgb(20, 42, 80));
+        screen.fill_circle(x as i32 + 7, slot_y as i32 + 7, 1, ui::rgb(214, 238, 255));
     }
 }
 
@@ -1072,9 +1252,17 @@ fn draw_library(
     queue: &[QueueItem],
     icons: &mut IconStore,
     queue_running: bool,
+    toast: Option<&Toast>,
 ) {
     screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
-    draw_header(screen, Page::Library, library, queue, queue_running);
+    draw_header(
+        screen,
+        Page::Library,
+        library,
+        queue,
+        queue_running,
+        anim_frame,
+    );
     draw_filter_bar(
         screen,
         Page::Library,
@@ -1097,78 +1285,37 @@ fn draw_library(
 
     if visible.is_empty() {
         if !query.is_empty() {
-            screen.text(
-                24,
-                56,
-                "No matches for search",
-                ui::COLOR_WARN,
-                ui::COLOR_BG,
-            );
-            draw_truncated(
+            draw_empty_state(
                 screen,
-                24,
-                82,
+                "No matches",
                 query,
-                ui::WIDTH - 48,
-                ui::COLOR_TEXT,
-                ui::COLOR_BG,
-            );
-            screen.text(
-                24,
-                108,
-                "Open the Search tab to edit the query",
-                ui::COLOR_DIM,
-                ui::COLOR_BG,
+                "Refine the query in Search",
+                ui::COLOR_WARN,
             );
         } else if let Some(region) = region_filter {
-            let text = format!("No games in region {}", region.code());
-            screen.text(24, 56, &text, ui::COLOR_WARN, ui::COLOR_BG);
-            screen.text(
-                24,
-                82,
+            let title = format!("No {} games found", region.code());
+            draw_empty_state(
+                screen,
+                &title,
                 "Press SELECT to change the region filter",
-                ui::COLOR_DIM,
-                ui::COLOR_BG,
+                "or Triangle to rescan the library",
+                ui::COLOR_WARN,
             );
         } else if let Some(err) = &library.index_error {
-            screen.text(24, 54, "NPS index error", ui::COLOR_WARN, ui::COLOR_BG);
-            draw_truncated(
+            draw_empty_state(
                 screen,
-                24,
-                80,
+                "NPS index error",
                 err,
-                ui::WIDTH - 48,
-                ui::COLOR_TEXT,
-                ui::COLOR_BG,
-            );
-            screen.text(
-                24,
-                106,
                 "Fix PSP_GAMES.tsv in PSP/GAME/pkgp",
-                ui::COLOR_DIM,
-                ui::COLOR_BG,
+                ui::COLOR_WARN,
             );
         } else {
-            screen.text(
-                24,
-                54,
-                "No ISOs or PSP_GAMES.tsv found",
-                ui::COLOR_WARN,
-                ui::COLOR_BG,
-            );
-            screen.text(
-                24,
-                80,
-                "ISO folder: ms0:/ISO or ef0:/ISO",
-                ui::COLOR_DIM,
-                ui::COLOR_BG,
-            );
-            screen.text(
-                24,
-                106,
-                "Index: ms0:/PSP/GAME/pkgp/PSP_GAMES.tsv",
-                ui::COLOR_DIM,
-                ui::COLOR_BG,
+            draw_empty_state(
+                screen,
+                "Nothing to play yet",
+                "Add ISO images to ms0:/ISO",
+                "or copy PSP_GAMES.tsv next to pkgp",
+                ui::COLOR_ACCENT,
             );
         }
     } else {
@@ -1270,8 +1417,8 @@ fn draw_library(
             );
             if is_queued {
                 let color = ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 248, 255), anim_frame);
-                screen.fill_circle(54, y as i32 + 9, 3, ui::rgb(10, 27, 58));
-                screen.fill_circle(54, y as i32 + 9, 2, color);
+                screen.fill_rounded_rect(51, y + 6, 6, 6, 2, ui::rgb(6, 16, 34));
+                screen.fill_rounded_rect(52, y + 7, 4, 4, 1, color);
             }
 
             let title_x = 60;
@@ -1314,7 +1461,9 @@ fn draw_library(
     }
 
     draw_footer_bg(screen);
-    if let Some(&index) = visible.get(selected) {
+    if let Some(toast) = toast {
+        draw_toast_line(screen, toast);
+    } else if let Some(&index) = visible.get(selected) {
         let game = &library.games[index];
         let mut x = 10;
         if let Some(title_id) = game.title_id {
@@ -1335,15 +1484,28 @@ fn draw_library(
             detail_color,
             ui::COLOR_FOOTER,
         );
+    } else {
+        screen.text(
+            10,
+            DETAIL_Y,
+            "No game selected",
+            ui::COLOR_DIM,
+            ui::COLOR_FOOTER,
+        );
+    }
 
+    if let Some(&index) = visible.get(selected) {
+        let game = &library.games[index];
         let is_local = matches!(game.source, Source::Local);
-        let is_queued = queued_index(queue, library, game).is_some();
+        let queued = queued_status(queue, library, game);
         let (action_label, action_color) = if is_local {
             ("Launch", ui::COLOR_TEXT)
-        } else if is_queued {
-            ("Unqueue", ui::COLOR_ACCENT)
         } else {
-            ("Queue", ui::COLOR_TEXT)
+            match queued {
+                None => ("Queue", ui::COLOR_TEXT),
+                Some(status) if status_removable(status) => ("Unqueue", ui::COLOR_ACCENT),
+                Some(_) => ("Active", ui::COLOR_DIM),
+            }
         };
         let gap = 8;
         let mut cx = 10;
@@ -1376,15 +1538,17 @@ fn draw_library(
             "Rescan",
             ui::COLOR_TEXT,
         ) + gap;
+        if !query.is_empty() {
+            cx = screen.button_hint(
+                cx,
+                CONTROLS_Y,
+                ui::ButtonIcon::Circle,
+                "Search",
+                ui::COLOR_TEXT,
+            ) + gap;
+        }
         screen.text(cx, CONTROLS_Y, "L/R Tabs", ui::COLOR_DIM, ui::COLOR_FOOTER);
     } else {
-        screen.text(
-            10,
-            DETAIL_Y,
-            "No game selected",
-            ui::COLOR_DIM,
-            ui::COLOR_FOOTER,
-        );
         let mut cx = 10;
         cx = screen.button_hint(
             cx,
@@ -1393,140 +1557,162 @@ fn draw_library(
             "Rescan",
             ui::COLOR_TEXT,
         ) + 8;
+        if !query.is_empty() {
+            cx = screen.button_hint(
+                cx,
+                CONTROLS_Y,
+                ui::ButtonIcon::Circle,
+                "Search",
+                ui::COLOR_TEXT,
+            ) + 8;
+        }
         screen.text(cx, CONTROLS_Y, "L/R Tabs", ui::COLOR_DIM, ui::COLOR_FOOTER);
     }
 }
 
-const KEY_COLS: usize = 8;
-const KEY_ROWS: usize = 5;
-const SEARCH_KEYS: [[&str; KEY_COLS]; KEY_ROWS] = [
-    ["A", "B", "C", "D", "E", "F", "G", "H"],
-    ["I", "J", "K", "L", "M", "N", "O", "P"],
-    ["Q", "R", "S", "T", "U", "V", "W", "X"],
-    ["Y", "Z", "0", "1", "2", "3", "4", "5"],
-    ["6", "7", "8", "9", "-", ".", "SPACE", "DONE"],
-];
-const KEY_X: usize = 16;
-const KEY_Y: usize = 43;
-const KEY_W: usize = 56;
-const KEY_H: usize = 16;
+const SEARCH_PANEL_Y: usize = 47;
+const SEARCH_PANEL_H: usize = 187;
+const SEARCH_LIST_Y: usize = 50;
+const SEARCH_ROWS: usize = 13;
+
+fn draw_magnifier(screen: &Screen, cx: i32, cy: i32, color: u32, bg: u32) {
+    screen.fill_circle(cx, cy, 3, color);
+    screen.fill_circle(cx, cy, 2, bg);
+    screen.fill_rect((cx + 2) as usize, (cy + 2) as usize, 2, 1, color);
+    screen.fill_rect((cx + 3) as usize, (cy + 1) as usize, 1, 2, color);
+}
 
 fn draw_search(
     screen: &Screen,
     library: &Library,
     visible: &[usize],
     query: &str,
-    search_cursor: usize,
     anim_frame: u32,
     queue: &[QueueItem],
     icons: &mut IconStore,
     queue_running: bool,
+    toast: Option<&Toast>,
 ) {
     screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
-    draw_header(screen, Page::Search, library, queue, queue_running);
+    draw_header(
+        screen,
+        Page::Search,
+        library,
+        queue,
+        queue_running,
+        anim_frame,
+    );
 
-    screen.fill_rounded_rect_alpha(10, 21, 460, 18, 6, ui::rgb(4, 12, 26), 188);
-    screen.fill_rounded_rect(13, 25, 2, 10, 1, ui::COLOR_ACCENT);
-    let mut x = 20;
-    screen.text(x, 22, "Search:", ui::COLOR_ACCENT, ui::COLOR_BG);
-    x += screen.text_width("Search:") + 5;
+    // Prominent search field card; Cross opens the native PSP OSK dialog.
+    screen.fill_rounded_rect_alpha(10, 21, 460, 24, 8, ui::rgb(34, 74, 134), 190);
+    screen.fill_rounded_rect_alpha(11, 22, 458, 22, 7, ui::rgb(4, 12, 26), 218);
+    screen.fill_rounded_rect_alpha(12, 23, 456, 3, 2, ui::rgb(255, 255, 255), 10);
+    let focus = ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(220, 246, 255), anim_frame);
+    draw_magnifier(screen, 21, 33, focus, ui::rgb(4, 12, 26));
+    let x = 31;
     let matches = if visible.len() == 1 {
         String::from("1 match")
     } else {
         format!("{} matches", visible.len())
     };
     let matches_w = screen.text_width(&matches);
-    let matches_x = ui::WIDTH.saturating_sub(18 + matches_w);
-    screen.text(matches_x, 22, &matches, ui::COLOR_DIM, ui::COLOR_BG);
+    let matches_x = ui::WIDTH.saturating_sub(20 + matches_w);
+    screen.text(
+        matches_x,
+        26,
+        &matches,
+        if query.is_empty() {
+            ui::COLOR_DIM
+        } else {
+            ui::COLOR_ACCENT
+        },
+        ui::COLOR_BG,
+    );
     let max_query = matches_x.saturating_sub(8 + x);
     if query.is_empty() {
         draw_truncated(
             screen,
             x,
-            22,
-            "type to search games...",
+            26,
+            "Press Cross to search games...",
             max_query,
             ui::COLOR_DIM,
             ui::COLOR_BG,
         );
     } else {
-        let query_w = screen.text_width(query);
-        if query_w <= max_query.saturating_sub(8) {
-            screen.text(x, 22, query, ui::COLOR_TEXT, ui::COLOR_BG);
-            screen.text(
-                x + query_w + 2,
-                22,
-                "_",
-                ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(220, 246, 255), anim_frame),
-                ui::COLOR_BG,
-            );
-        } else {
-            draw_truncated(
-                screen,
-                x,
-                22,
-                query,
-                max_query,
-                ui::COLOR_TEXT,
-                ui::COLOR_BG,
-            );
-        }
+        draw_truncated(
+            screen,
+            x,
+            26,
+            query,
+            max_query,
+            ui::COLOR_TEXT,
+            ui::COLOR_BG,
+        );
     }
 
-    screen.fill_rounded_rect_alpha(10, 42, 460, 82, 8, ui::rgb(5, 12, 26), 142);
-    let cursor_col = search_cursor % KEY_COLS;
-    let cursor_row = (search_cursor / KEY_COLS).min(KEY_ROWS - 1);
-    for row in 0..KEY_ROWS {
-        for col in 0..KEY_COLS {
-            let key = SEARCH_KEYS[row][col];
-            let kx = KEY_X + col * KEY_W;
-            let ky = KEY_Y + row * KEY_H;
-            let is_cursor = row == cursor_row && col == cursor_col;
-            if is_cursor {
-                screen.fill_rounded_rect_gradient(
-                    kx + 2,
-                    ky + 1,
-                    KEY_W - 4,
-                    14,
-                    4,
-                    ui::rgb(55, 136, 236),
-                    ui::rgb(28, 82, 176),
-                );
-            }
-            let fg = if is_cursor {
-                ui::COLOR_SELECTED_TEXT
-            } else if key == "DONE" {
-                ui::COLOR_LOCAL
-            } else if key == "SPACE" {
-                ui::COLOR_DIM
-            } else {
-                ui::COLOR_TEXT
-            };
-            let w = screen.text_width(key);
-            screen.text(
-                kx + KEY_W.saturating_sub(w) / 2,
-                ky + 1,
-                key,
-                fg,
-                ui::COLOR_BG,
-            );
-        }
-    }
-
-    screen.fill_rounded_rect_alpha(10, 126, 460, 104, 8, ui::rgb(5, 12, 26), 150);
+    screen.fill_rounded_rect_alpha(
+        4,
+        SEARCH_PANEL_Y,
+        472,
+        SEARCH_PANEL_H,
+        8,
+        ui::rgb(5, 12, 26),
+        152,
+    );
     if visible.is_empty() {
-        let message = if query.is_empty() {
-            "Library is empty"
+        if !query.is_empty() {
+            draw_empty_state(
+                screen,
+                "No matches",
+                query,
+                "Press Cross to edit your search",
+                ui::COLOR_WARN,
+            );
+        } else if library.index_error.is_some() {
+            draw_empty_state(
+                screen,
+                "Cannot search yet",
+                "Fix PSP_GAMES.tsv in PSP/GAME/pkgp",
+                "Then press Triangle to rescan",
+                ui::COLOR_WARN,
+            );
         } else {
-            "No matching games"
-        };
-        screen.text(20, 132, message, ui::COLOR_DIM, ui::COLOR_BG);
+            draw_empty_state(
+                screen,
+                "No games to search",
+                "Add ISOs or copy PSP_GAMES.tsv",
+                "Rescan from Library, then return here",
+                ui::COLOR_ACCENT,
+            );
+        }
     } else {
-        for (row, &index) in visible.iter().take(7).enumerate() {
+        let rows = visible.len().min(SEARCH_ROWS);
+        for row in 0..rows {
+            let y = SEARCH_LIST_Y + row * LINE_H;
+            if row % 2 == 1 {
+                screen.fill_rect_alpha(8, y - 1, 456, 13, ui::rgb(255, 255, 255), 6);
+            }
+        }
+        for (row, &index) in visible.iter().take(rows).enumerate() {
             let game = &library.games[index];
-            let y = 130 + row * LINE_H;
+            let y = SEARCH_LIST_Y + row * LINE_H;
             let is_local = matches!(game.source, Source::Local);
-            screen.text(16, y, game.region.code(), ui::COLOR_NPS, ui::COLOR_BG);
+            let (badge_bg, badge_fg) = if is_local {
+                (ui::rgb(18, 72, 74), ui::COLOR_LOCAL)
+            } else {
+                (ui::rgb(24, 48, 100), ui::COLOR_NPS)
+            };
+            screen.fill_rounded_rect(15, y, 24, 12, 3, badge_bg);
+            let code = game.region.code();
+            let code_w = screen.text_width(code);
+            screen.text(
+                15 + 24usize.saturating_sub(code_w) / 2,
+                y,
+                code,
+                badge_fg,
+                ui::COLOR_PANEL,
+            );
             let local_iso = if is_local {
                 Some(library.text(game.path))
             } else {
@@ -1542,7 +1728,7 @@ fn draw_search(
             });
             draw_icon_slot(
                 screen,
-                38,
+                42,
                 y,
                 icon,
                 if is_local {
@@ -1553,49 +1739,57 @@ fn draw_search(
             );
             let size = human_size(game.size);
             let size_w = screen.text_width(&size);
-            let size_x = ui::WIDTH.saturating_sub(20 + size_w);
+            let size_x = ui::WIDTH.saturating_sub(16 + size_w);
             draw_truncated(
                 screen,
-                58,
+                60,
                 y,
                 library.text(game.name),
-                size_x.saturating_sub(64),
+                size_x.saturating_sub(66),
                 ui::COLOR_TEXT,
-                ui::COLOR_BG,
+                ui::COLOR_PANEL,
             );
-            screen.text(size_x, y, &size, ui::COLOR_DIM, ui::COLOR_BG);
+            screen.text(size_x, y, &size, ui::COLOR_DIM, ui::COLOR_PANEL);
         }
     }
 
     draw_footer_bg(screen);
-    screen.text(
-        10,
-        DETAIL_Y,
-        "Live filter by game name or title ID",
-        ui::COLOR_DIM,
-        ui::COLOR_FOOTER,
-    );
+    if let Some(toast) = toast {
+        draw_toast_line(screen, toast);
+    } else {
+        screen.text(
+            10,
+            DETAIL_Y,
+            "Search by game name or title ID with the PSP system keyboard",
+            ui::COLOR_DIM,
+            ui::COLOR_FOOTER,
+        );
+    }
     let gap = 8;
     let mut cx = 10;
     cx = screen.button_hint(
         cx,
         CONTROLS_Y,
         ui::ButtonIcon::Cross,
-        "Type",
+        if query.is_empty() { "Search" } else { "Edit" },
         ui::COLOR_TEXT,
     ) + gap;
     cx = screen.button_hint(
         cx,
         CONTROLS_Y,
         ui::ButtonIcon::Square,
-        "Del",
-        ui::COLOR_TEXT,
+        "Clear",
+        if query.is_empty() {
+            ui::COLOR_DIM
+        } else {
+            ui::COLOR_TEXT
+        },
     ) + gap;
     cx = screen.button_hint(
         cx,
         CONTROLS_Y,
         ui::ButtonIcon::Triangle,
-        "Clear",
+        "Rescan",
         ui::COLOR_TEXT,
     ) + gap;
     cx = screen.button_hint(
@@ -1625,12 +1819,21 @@ fn draw_queue(
     queue: &[QueueItem],
     selected: usize,
     scroll: usize,
+    highlight_fp: i32,
     anim_frame: u32,
     icons: &mut IconStore,
     queue_running: bool,
+    toast: Option<&Toast>,
 ) {
     screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
-    draw_header(screen, Page::Queue, library, queue, queue_running);
+    draw_header(
+        screen,
+        Page::Queue,
+        library,
+        queue,
+        queue_running,
+        anim_frame,
+    );
     draw_filter_bar(screen, Page::Queue, "", None, SortOrder::NameAsc, 0, queue);
     screen.fill_rounded_rect_alpha(
         4,
@@ -1643,26 +1846,12 @@ fn draw_queue(
     );
 
     if queue.is_empty() {
-        screen.text(
-            24,
-            58,
+        draw_empty_state(
+            screen,
             "Download queue is empty",
-            ui::COLOR_WARN,
-            ui::COLOR_BG,
-        );
-        screen.text(
-            24,
-            84,
-            "Press X on NPS games in Library to add them",
-            ui::COLOR_DIM,
-            ui::COLOR_BG,
-        );
-        screen.text(
-            24,
-            108,
+            "Press Cross on NPS games in Library to queue them",
             "Downloads start automatically in the background",
-            ui::COLOR_DIM,
-            ui::COLOR_BG,
+            ui::COLOR_ACCENT,
         );
     } else {
         let end = (scroll + VISIBLE_ROWS).min(queue.len());
@@ -1674,29 +1863,28 @@ fn draw_queue(
             }
         }
         if selected < queue.len() {
-            let row = selected.saturating_sub(scroll);
-            if row < VISIBLE_ROWS {
-                let card_y = LIST_Y + row * LINE_H - 1;
-                screen.fill_rounded_rect_gradient(
-                    8,
-                    card_y,
-                    456,
-                    14,
-                    4,
-                    ui::rgb(55, 136, 236),
-                    ui::rgb(28, 82, 176),
-                );
-                let sheen = 18 + ((anim_frame as usize * 2) % 420);
-                screen.fill_rect_alpha(sheen, card_y + 1, 30, 12, ui::rgb(255, 255, 255), 15);
-                screen.fill_rounded_rect(
-                    11,
-                    card_y + 2,
-                    2,
-                    10,
-                    1,
-                    ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 246, 255), anim_frame),
-                );
-            }
+            let max_row_fp = (VISIBLE_ROWS.saturating_sub(1) as i32) * 16;
+            let row_fp = highlight_fp.clamp(0, max_row_fp);
+            let card_y = (LIST_Y as i32 - 1 + row_fp * LINE_H as i32 / 16) as usize;
+            screen.fill_rounded_rect_gradient(
+                8,
+                card_y,
+                456,
+                14,
+                4,
+                ui::rgb(55, 136, 236),
+                ui::rgb(28, 82, 176),
+            );
+            let sheen = 18 + ((anim_frame as usize * 2) % 420);
+            screen.fill_rect_alpha(sheen, card_y + 1, 30, 12, ui::rgb(255, 255, 255), 15);
+            screen.fill_rounded_rect(
+                11,
+                card_y + 2,
+                2,
+                10,
+                1,
+                ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 246, 255), anim_frame),
+            );
         }
 
         for (row, item) in queue[scroll..end].iter().enumerate() {
@@ -1795,6 +1983,33 @@ fn draw_queue(
                 right_color
             };
             screen.text(right_x, y, &right, rc, row_bg);
+
+            // Thin inline activity meter along the row bottom edge.
+            if matches!(
+                item.status,
+                QueueStatus::Downloading | QueueStatus::Extracting
+            ) {
+                let track_x = 14;
+                let track_y = y + 12;
+                let track_w = 448;
+                screen.fill_rect_alpha(track_x, track_y, track_w, 1, ui::rgb(5, 13, 28), 225);
+                if item.status == QueueStatus::Downloading {
+                    if item.total > 0 && item.done > 0 {
+                        let fill = ((track_w as u64 * item.done.min(item.total)) / item.total)
+                            .max(2) as usize;
+                        screen.fill_rect(track_x, track_y, fill.min(track_w), 1, ui::COLOR_ACCENT);
+                    }
+                } else {
+                    let segment = 96usize.min(track_w);
+                    let travel = track_w - segment;
+                    let pos = if travel > 0 {
+                        (anim_frame as usize * 3) % (travel + 1)
+                    } else {
+                        0
+                    };
+                    screen.fill_rect(track_x + pos, track_y, segment, 1, ui::rgb(190, 175, 255));
+                }
+            }
         }
 
         if queue.len() > VISIBLE_ROWS {
@@ -1820,7 +2035,9 @@ fn draw_queue(
     }
 
     draw_footer_bg(screen);
-    if let Some(item) = queue.get(selected) {
+    if let Some(toast) = toast {
+        draw_toast_line(screen, toast);
+    } else if let Some(item) = queue.get(selected) {
         let mut x = 10;
         screen.text(
             x,
@@ -1851,36 +2068,53 @@ fn draw_queue(
                 ui::COLOR_FOOTER,
             );
         }
+    } else {
+        screen.text(
+            10,
+            DETAIL_Y,
+            "Queue is empty",
+            ui::COLOR_DIM,
+            ui::COLOR_FOOTER,
+        );
+    }
+
+    if let Some(item) = queue.get(selected) {
         let done_selected = item.status == QueueStatus::Done;
+        let can_remove = status_removable(item.status);
+        let has_finished = queue
+            .iter()
+            .any(|entry| matches!(entry.status, QueueStatus::Done | QueueStatus::Failed));
         let gap = 8;
         let mut cx = 10;
-        let action = if done_selected {
-            "Launch"
+        let (action, action_color) = if done_selected {
+            ("Launch", ui::COLOR_TEXT)
         } else if queue_running {
-            "Running"
+            ("Running", ui::COLOR_DIM)
         } else {
-            "Start"
+            ("Start", ui::COLOR_TEXT)
         };
-        cx = screen.button_hint(
-            cx,
-            CONTROLS_Y,
-            ui::ButtonIcon::Cross,
-            action,
-            ui::COLOR_TEXT,
-        ) + gap;
+        cx = screen.button_hint(cx, CONTROLS_Y, ui::ButtonIcon::Cross, action, action_color) + gap;
         cx = screen.button_hint(
             cx,
             CONTROLS_Y,
             ui::ButtonIcon::Square,
             "Remove",
-            ui::COLOR_TEXT,
+            if can_remove {
+                ui::COLOR_TEXT
+            } else {
+                ui::COLOR_DIM
+            },
         ) + gap;
         cx = screen.button_hint(
             cx,
             CONTROLS_Y,
             ui::ButtonIcon::Triangle,
             "Clear",
-            ui::COLOR_TEXT,
+            if has_finished {
+                ui::COLOR_TEXT
+            } else {
+                ui::COLOR_DIM
+            },
         ) + gap;
         let circle_label = if queue_running { "Cancel" } else { "Library" };
         cx = screen.button_hint(
@@ -1892,13 +2126,6 @@ fn draw_queue(
         ) + gap;
         screen.text(cx, CONTROLS_Y, "L/R Tabs", ui::COLOR_DIM, ui::COLOR_FOOTER);
     } else {
-        screen.text(
-            10,
-            DETAIL_Y,
-            "Queue is empty",
-            ui::COLOR_DIM,
-            ui::COLOR_FOOTER,
-        );
         let gap = 8;
         let mut cx = 10;
         cx = screen.button_hint(
@@ -2691,9 +2918,10 @@ pub fn run() {
     let mut scroll = 0usize;
     let mut highlight_fp = 0i32;
     let mut page = Page::Library;
-    let mut search_cursor = 0usize;
     let mut queue_selected = 0usize;
     let mut queue_scroll = 0usize;
+    let mut queue_highlight_fp = 0i32;
+    let mut toast: Option<Toast> = None;
     let mut seen_done_generation = with_queue(|q| q.done_generation);
     let mut prev = sys::CtrlButtons::empty();
     let mut state = State::Normal;
@@ -2706,6 +2934,9 @@ pub fn run() {
         let now = read_buttons();
         let time = now_us();
         let mut changed = false;
+        if toast.as_ref().is_some_and(|entry| time >= entry.until) {
+            toast = None;
+        }
 
         if !matches!(&state, State::Normal) {
             if just_pressed(now, prev, sys::CtrlButtons::CROSS)
@@ -2768,6 +2999,11 @@ pub fn run() {
                         selected = 0;
                         scroll = 0;
                         highlight_fp = 0;
+                        set_toast(
+                            &mut toast,
+                            format!("Sort: {}", sort.label()),
+                            ui::COLOR_ACCENT,
+                        );
                         changed = true;
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::SELECT) {
@@ -2776,6 +3012,11 @@ pub fn run() {
                         selected = 0;
                         scroll = 0;
                         highlight_fp = 0;
+                        set_toast(
+                            &mut toast,
+                            format!("Region: {}", region_filter_label(region_filter)),
+                            ui::COLOR_ACCENT,
+                        );
                         changed = true;
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
@@ -2790,6 +3031,11 @@ pub fn run() {
                             &mut highlight_fp,
                         );
                         with_queue(|q| q.icons.retry_missing());
+                        set_toast(
+                            &mut toast,
+                            String::from("Library rescanned"),
+                            ui::COLOR_ACCENT,
+                        );
                         changed = true;
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
@@ -2822,12 +3068,7 @@ pub fn run() {
                                             .map(|item| item.status)
                                     });
                                     if let Some(status) = existing_status {
-                                        if matches!(
-                                            status,
-                                            QueueStatus::Queued
-                                                | QueueStatus::Done
-                                                | QueueStatus::Failed
-                                        ) {
+                                        if status_removable(status) {
                                             let len = with_queue(|q| {
                                                 q.items.retain(|item| item.title_id != title_id);
                                                 q.items.len()
@@ -2836,6 +3077,17 @@ pub fn run() {
                                                 queue_selected = len.saturating_sub(1);
                                             }
                                             adjust_scroll(&mut queue_scroll, queue_selected, len);
+                                            set_toast(
+                                                &mut toast,
+                                                format!("Removed: {}", library.text(game.name)),
+                                                ui::COLOR_ACCENT,
+                                            );
+                                        } else {
+                                            set_toast(
+                                                &mut toast,
+                                                String::from("Active transfer - open Queue tab"),
+                                                ui::COLOR_WARN,
+                                            );
                                         }
                                     } else {
                                         let item = QueueItem {
@@ -2849,86 +3101,98 @@ pub fn run() {
                                             total: game.size,
                                             error: None,
                                         };
-                                        push_queue_item(item, library.storage_device);
+                                        if push_queue_item(item, library.storage_device) {
+                                            set_toast(
+                                                &mut toast,
+                                                format!("Queued: {}", library.text(game.name)),
+                                                ui::COLOR_ACCENT,
+                                            );
+                                        } else {
+                                            set_toast(
+                                                &mut toast,
+                                                String::from("Queue is full (32 items)"),
+                                                ui::COLOR_WARN,
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    if just_pressed(now, prev, sys::CtrlButtons::CIRCLE) && !query.is_empty() {
+                        page = Page::Search;
+                        changed = true;
+                    }
                     adjust_scroll(&mut scroll, selected, visible.len());
                 }
                 Page::Search => {
-                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::LEFT, time) {
-                        let col = search_cursor % KEY_COLS;
-                        let row = search_cursor / KEY_COLS;
-                        let new_col = if col == 0 { KEY_COLS - 1 } else { col - 1 };
-                        search_cursor = row * KEY_COLS + new_col;
-                        changed = true;
-                    }
-                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::RIGHT, time) {
-                        let col = search_cursor % KEY_COLS;
-                        let row = search_cursor / KEY_COLS;
-                        search_cursor = row * KEY_COLS + (col + 1) % KEY_COLS;
-                        changed = true;
-                    }
-                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::UP, time) {
-                        let col = search_cursor % KEY_COLS;
-                        let row = search_cursor / KEY_COLS;
-                        let new_row = if row == 0 { KEY_ROWS - 1 } else { row - 1 };
-                        search_cursor = new_row * KEY_COLS + col;
-                        changed = true;
-                    }
-                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::DOWN, time) {
-                        let col = search_cursor % KEY_COLS;
-                        let row = search_cursor / KEY_COLS;
-                        search_cursor = ((row + 1) % KEY_ROWS) * KEY_COLS + col;
-                        changed = true;
-                    }
-                    if just_pressed(now, prev, sys::CtrlButtons::SQUARE) {
-                        if query.pop().is_some() {
-                            visible = rebuild_after_query(&library, &query, region_filter);
-                            selected = 0;
-                            scroll = 0;
-                            highlight_fp = 0;
-                            changed = true;
+                    if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
+                        screen.prepare_dialog_overlay();
+                        match osk::prompt(&query, screen.displayed_ptr()) {
+                            OskOutcome::Accepted(text) => {
+                                query = text;
+                                visible = rebuild_after_query(&library, &query, region_filter);
+                                selected = 0;
+                                scroll = 0;
+                                highlight_fp = 0;
+                                page = Page::Library;
+                                if query.is_empty() {
+                                    set_toast(
+                                        &mut toast,
+                                        String::from("Search cleared"),
+                                        ui::COLOR_ACCENT,
+                                    );
+                                } else {
+                                    set_toast(
+                                        &mut toast,
+                                        format!("Search: {}", query),
+                                        ui::COLOR_ACCENT,
+                                    );
+                                }
+                                changed = true;
+                            }
+                            OskOutcome::Cancelled => {
+                                changed = true;
+                            }
+                            OskOutcome::Failed => {
+                                set_toast(
+                                    &mut toast,
+                                    String::from("PSP keyboard unavailable"),
+                                    ui::COLOR_WARN,
+                                );
+                                changed = true;
+                            }
                         }
                     }
-                    if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
+                    if just_pressed(now, prev, sys::CtrlButtons::SQUARE) {
                         if !query.is_empty() {
                             query.clear();
                             visible = rebuild_after_query(&library, &query, region_filter);
                             selected = 0;
                             scroll = 0;
                             highlight_fp = 0;
+                            set_toast(&mut toast, String::from("Search cleared"), ui::COLOR_ACCENT);
                             changed = true;
                         }
                     }
-                    if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
-                        let row = (search_cursor / KEY_COLS).min(KEY_ROWS - 1);
-                        let col = search_cursor % KEY_COLS;
-                        let key = SEARCH_KEYS[row][col];
-                        if key == "DONE" {
-                            page = Page::Library;
-                            changed = true;
-                        } else if key == "SPACE" {
-                            if query.len() < 32 {
-                                query.push(' ');
-                                visible = rebuild_after_query(&library, &query, region_filter);
-                                selected = 0;
-                                scroll = 0;
-                                highlight_fp = 0;
-                                changed = true;
-                            }
-                        } else if let Some(ch) = key.chars().next() {
-                            if query.len() < 32 {
-                                query.push(ch);
-                                visible = rebuild_after_query(&library, &query, region_filter);
-                                selected = 0;
-                                scroll = 0;
-                                highlight_fp = 0;
-                                changed = true;
-                            }
-                        }
+                    if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
+                        reload_library_preserving(
+                            &mut library,
+                            sort,
+                            &query,
+                            region_filter,
+                            &mut visible,
+                            &mut selected,
+                            &mut scroll,
+                            &mut highlight_fp,
+                        );
+                        with_queue(|q| q.icons.retry_missing());
+                        set_toast(
+                            &mut toast,
+                            String::from("Library rescanned"),
+                            ui::COLOR_ACCENT,
+                        );
+                        changed = true;
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::CIRCLE) {
                         page = Page::Library;
@@ -2970,32 +3234,62 @@ pub fn run() {
                         changed = true;
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::SQUARE) {
-                        let new_len = with_queue(|q| {
+                        let (new_len, removed, active) = with_queue(|q| {
+                            let mut removed = false;
+                            let mut active = false;
                             if queue_selected < q.items.len() {
                                 let status = q.items[queue_selected].status;
-                                if matches!(
-                                    status,
-                                    QueueStatus::Queued | QueueStatus::Done | QueueStatus::Failed
-                                ) {
+                                if status_removable(status) {
                                     q.items.remove(queue_selected);
+                                    removed = true;
+                                } else {
+                                    active = true;
                                 }
                             }
-                            q.items.len()
+                            (q.items.len(), removed, active)
                         });
                         if queue_selected >= new_len {
                             queue_selected = new_len.saturating_sub(1);
                         }
+                        if removed {
+                            set_toast(
+                                &mut toast,
+                                String::from("Removed from queue"),
+                                ui::COLOR_ACCENT,
+                            );
+                        } else if active {
+                            set_toast(
+                                &mut toast,
+                                String::from("Cannot remove an active item"),
+                                ui::COLOR_WARN,
+                            );
+                        }
                         changed = true;
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
-                        let new_len = with_queue(|q| {
+                        let (new_len, cleared) = with_queue(|q| {
+                            let before = q.items.len();
                             q.items.retain(|item| {
                                 !matches!(item.status, QueueStatus::Done | QueueStatus::Failed)
                             });
-                            q.items.len()
+                            (q.items.len(), before - q.items.len())
                         });
                         if queue_selected >= new_len {
                             queue_selected = new_len.saturating_sub(1);
+                        }
+                        if cleared > 0 {
+                            let suffix = if cleared == 1 { "" } else { "s" };
+                            set_toast(
+                                &mut toast,
+                                format!("Cleared {cleared} finished item{suffix}"),
+                                ui::COLOR_ACCENT,
+                            );
+                        } else {
+                            set_toast(
+                                &mut toast,
+                                String::from("Nothing finished to clear"),
+                                ui::COLOR_DIM,
+                            );
                         }
                         changed = true;
                     }
@@ -3030,10 +3324,43 @@ pub fn run() {
                                             item.error = Some(String::from("ISO image is missing"));
                                         }
                                     });
+                                    set_toast(
+                                        &mut toast,
+                                        String::from("ISO image is missing"),
+                                        ui::COLOR_WARN,
+                                    );
                                     changed = true;
                                 }
                             } else {
-                                let _ = start_queue_if_idle(library.storage_device, true);
+                                let started = start_queue_if_idle(library.storage_device, true);
+                                if started {
+                                    set_toast(
+                                        &mut toast,
+                                        String::from("Queue started"),
+                                        ui::COLOR_ACCENT,
+                                    );
+                                } else {
+                                    let (running, pending) = with_queue(|q| {
+                                        (
+                                            q.running,
+                                            q.items.iter().any(|item| {
+                                                matches!(
+                                                    item.status,
+                                                    QueueStatus::Queued
+                                                        | QueueStatus::Ready
+                                                        | QueueStatus::Failed
+                                                )
+                                            }),
+                                        )
+                                    });
+                                    if !running && pending {
+                                        set_toast(
+                                            &mut toast,
+                                            String::from("Could not start queue worker"),
+                                            ui::COLOR_WARN,
+                                        );
+                                    }
+                                }
                                 changed = true;
                             }
                         }
@@ -3042,6 +3369,11 @@ pub fn run() {
                         let running = with_queue(|q| q.running);
                         if running {
                             QUEUE_CANCEL.store(true, Ordering::Relaxed);
+                            set_toast(
+                                &mut toast,
+                                String::from("Cancelling active transfers..."),
+                                ui::COLOR_WARN,
+                            );
                         } else {
                             page = Page::Library;
                         }
@@ -3055,6 +3387,7 @@ pub fn run() {
 
         let generation = with_queue(|q| q.done_generation);
         if generation != seen_done_generation {
+            let newly_done = generation.wrapping_sub(seen_done_generation);
             seen_done_generation = generation;
             reload_library_preserving(
                 &mut library,
@@ -3067,20 +3400,21 @@ pub fn run() {
                 &mut highlight_fp,
             );
             with_queue(|q| q.icons.retry_missing());
+            let message = if newly_done > 1 {
+                format!("{newly_done} ISOs ready")
+            } else {
+                String::from("Download complete - ISO ready")
+            };
+            set_toast(&mut toast, message, ui::COLOR_LOCAL);
             changed = true;
         }
 
         let animating = matches!(&state, State::Normal);
-        if animating && page == Page::Library {
-            let target_fp = (selected.saturating_sub(scroll) as i32) * 16;
-            let diff = target_fp - highlight_fp;
-            if diff > 32 || diff < -32 {
-                highlight_fp = target_fp;
-            } else if diff > 0 {
-                highlight_fp = (highlight_fp + 4).min(target_fp);
-            } else if diff < 0 {
-                highlight_fp = (highlight_fp - 4).max(target_fp);
-            }
+        if animating {
+            let library_target = (selected.saturating_sub(scroll) as i32) * 16;
+            highlight_fp = animate_row_highlight(highlight_fp, library_target);
+            let queue_target = (queue_selected.saturating_sub(queue_scroll) as i32) * 16;
+            queue_highlight_fp = animate_row_highlight(queue_highlight_fp, queue_target);
         }
 
         if changed {
@@ -3122,17 +3456,18 @@ pub fn run() {
                             items,
                             icons,
                             queue_running,
+                            toast.as_ref(),
                         ),
                         Page::Search => draw_search(
                             &screen,
                             &library,
                             &visible,
                             &query,
-                            search_cursor,
                             anim_frame,
                             items,
                             icons,
                             queue_running,
+                            toast.as_ref(),
                         ),
                         Page::Queue => draw_queue(
                             &screen,
@@ -3140,9 +3475,11 @@ pub fn run() {
                             items,
                             queue_selected,
                             queue_scroll,
+                            queue_highlight_fp,
                             anim_frame,
                             icons,
                             queue_running,
+                            toast.as_ref(),
                         ),
                     }
                 }
