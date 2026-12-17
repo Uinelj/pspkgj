@@ -16,14 +16,26 @@ pub const ISO_DIR: &str = "ISO";
 pub const CACHE_DIR: &str = "PSP/GAME/pkgp/cache";
 /// File name of the NoPayStation PSP game index.
 pub const INDEX_FILE: &str = "PSP_GAMES.tsv";
+/// Official NoPayStation PSP catalog, fetched on first boot over plain HTTP.
+pub const NPS_CATALOG_URL: &str = "http://nopaystation.com/tsv/PSP_GAMES.tsv";
 
 fn device_root(device: &str) -> &str {
     device.trim_end_matches('/')
 }
 
+/// Directory holding pkgp and its optional configuration/data files.
+pub fn app_dir(device: &str) -> String {
+    format!("{}/{APP_DIR}", device_root(device))
+}
+
 /// Path of `PSP_GAMES.tsv` on a storage device such as `"ms0:"`.
 pub fn index_path(device: &str) -> String {
-    format!("{}/{APP_DIR}/{INDEX_FILE}", device_root(device))
+    format!("{}/{INDEX_FILE}", app_dir(device))
+}
+
+/// Temporary path used while atomically fetching `PSP_GAMES.tsv`.
+pub fn index_part_path(device: &str) -> String {
+    format!("{}.part", index_path(device))
 }
 
 /// Directory where finished ISO images are written.
@@ -140,6 +152,10 @@ mod tests {
     fn paths_live_under_the_selected_device() {
         assert_eq!(index_path("ms0:"), "ms0:/PSP/GAME/pkgp/PSP_GAMES.tsv");
         assert_eq!(index_path("ef0:/"), "ef0:/PSP/GAME/pkgp/PSP_GAMES.tsv");
+        assert_eq!(
+            index_part_path("ms0:"),
+            "ms0:/PSP/GAME/pkgp/PSP_GAMES.tsv.part"
+        );
         assert_eq!(iso_path("ms0:", "NPUF30007"), "ms0:/ISO/NPUF30007.iso");
         assert_eq!(
             iso_temp_path("ms0:", "NPUF30007"),

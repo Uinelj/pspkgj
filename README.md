@@ -139,9 +139,9 @@ on screen while Japanese text remains readable.
 The top bar has three pages — **Library**, **Search** and **Queue** — switched
 with **L/R**. It uses gradient active-tab pills, a live queue status pill
 (`DL 43% EX 12.6M`, `EX 12.6M`, `2 pending`, `2 done`, `Cancelling...`) with
-a pulsing status dot, and bordered local/NPS counts. When an active transfer
-needs the room, the status pill takes priority and the count pill is hidden
-for that frame.
+a pulsing status dot, and bordered installed/NPS counts. When an active
+transfer needs the room, the status pill takes priority and the count pill
+is hidden for that frame.
 
 The UX is built around immediate, legible feedback:
 
@@ -227,8 +227,32 @@ On a PSP Go, `ef0:/PSP/GAME/pkgp/PSP_GAMES.tsv` is also searched. Entries with
 a plain `http://` download link and a non-zero size are shown alongside local
 images. Unavailable catalog rows (`MISSING`, `CART ONLY`, or blank sizes) are
 skipped. Older PKG layouts without an item-table metadata entry default to
-offset 0. An NPS entry is hidden when `ms0:/ISO/<title-id>.iso` or
-`ef0:/ISO/<title-id>.iso` already exists.
+offset 0.
+
+**First-boot catalog fetch:** if no non-empty `PSP_GAMES.tsv` exists on either
+device at startup, pkgp opens a `FIRST BOOT SETUP` progress screen and fetches
+the official catalog from
+`http://nopaystation.com/tsv/PSP_GAMES.tsv` into
+`<device>:/PSP/GAME/pkgp/PSP_GAMES.tsv` (via a `.part` file, size/format
+validation and atomic rename). The PSP must have a Wi-Fi network configured;
+**Circle** skips the download, and a failed fetch offers **Cross Retry** or
+**Circle Skip** with the reason shown. After skipping or a failure, **Triangle**
+retries the catalog fetch on demand. The progress card shows the current phase
+(`Waiting for Wi-Fi...`, `Downloading game list...`) and received bytes.
+
+**Installed-game scanning:** pkgp detects games already on the console so the
+fetched catalog does not offer them as fresh downloads:
+
+- Local images under `ms0:/ISO` / `ef0:/ISO` are matched by `PARAM.SFO` title ID
+  (and by filename stem for compressed images), regardless of their filename.
+- Installed `EBOOT.PBP` games under `ms0:/PSP/GAME/<folder>/EBOOT.PBP` or
+  `ef0:/PSP/GAME/<folder>/EBOOT.PBP` are matched by reading `DISC_ID` from the
+  PBP `PARAM.SFO` header.
+- A matching catalog entry is merged with the installed copy into one row
+  labeled **`INSTALLED`** instead of showing a duplicate local row. Installed
+  ISO rows launch locally; installed PBP rows tell you to launch from the PSP
+  XMB. The top-bar pill shows `N INSTALLED  M NPS`, where `M` counts catalog
+  entries that are still downloadable.
 
 A full NoPayStation `PSP_GAMES.tsv` has thousands of games. To stay within the
 PSP's kernel object limit — `rust-psp`'s default allocator consumes a kernel
@@ -316,10 +340,10 @@ concurrency should be verified on hardware.
 | --- | --- | --- | --- |
 | D-Pad Up / Down | Move selection | Move OSK cursor (while OSK open) | Move selection |
 | D-Pad Left / Right | Move one page | Move OSK cursor (while OSK open) | Move one page |
-| Cross | Launch local ISO / toggle NPS queue | Open PSP system keyboard | Launch Done item / Start or resume idle queue |
+| Cross | Launch installed ISO / toggle uninstalled NPS queue | Open PSP system keyboard | Launch Done item / Start or resume idle queue |
 | Circle | Open Search when query active | Return to Library | Cancel active queue, or return to Library |
 | Square | Cycle sort order | Clear query | Remove selected non-active item |
-| Triangle | Rescan library | Rescan library/index | Clear Done and Failed items |
+| Triangle | Rescan library; retries catalog fetch if missing | Same | Clear Done and Failed items |
 | Select | Cycle region filter | — | — |
 | Start | — | Finish while OSK is open | — |
 | L / R | Switch pages (Library / Search / Queue) | Same | Same |
@@ -401,6 +425,14 @@ Smoke tests with the release build covered:
 - UX polish smoke pass: filter chips, action toasts, queue inline progress
   bars, queue highlight slides, search result icons/zebra rows, empty states,
   and contextual footer hints.
+- First-boot catalog fetch against the live HTTP NoPayStation endpoint on an
+  empty memstick: `FIRST BOOT SETUP` progress screen, successful download of
+  the ~650 KB `PSP_GAMES.tsv`, validation/rename and automatic library load
+  (1821 downloadable entries). Also verified installed-game marking with an
+  arbitrary-named local `Age of Zombies.iso` and a synthetic
+  `PSP/GAME/NPHG00061/EBOOT.PBP` `PARAM.SFO` `DISC_ID`: the catalog merged
+  those into `INSTALLED` rows and showed `2 INSTALLED  1819 NPS` with 1821
+  total rows.
 - Multi-select queueing with Cross, automatic background start, live top-bar
   status (`DL %`, `EX bytes`, pending/done), auto-reload when ISOs complete,
   queue removal/clearing and launching Done rows (to the emulator's launch
@@ -446,7 +478,8 @@ during the network phase is best verified on a real PSP.
 ## Layout
 
 - `src/lib.rs`, `src/iso9660.rs`, `src/sfo.rs`, `src/gameinfo.rs` — minimal
-  ISO 9660 + PSP metadata readers.
+  ISO 9660 + PSP metadata readers, including PBP `PARAM.SFO` title-ID reading
+  for installed EBOOT detection.
 - `src/region.rs`, `src/nps.rs`, `src/download.rs` — title-ID region mapping,
   borrowed NoPayStation `PSP_GAMES.tsv` parser, and download paths / safe
   filename stems / canonical icon stems / resume planning.

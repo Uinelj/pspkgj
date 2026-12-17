@@ -74,6 +74,12 @@ enum Source {
     Nps { url: TextRef },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallKind {
+    Iso,
+    Pbp,
+}
+
 #[derive(Clone, Copy)]
 struct Game {
     path: TextRef,
@@ -83,6 +89,8 @@ struct Game {
     has_eboot_old: bool,
     size: u64,
     source: Source,
+    install_path: TextRef,
+    install_kind: Option<InstallKind>,
 }
 
 /// All game names, paths and URLs are kept in one arena. The PSP global
@@ -91,10 +99,11 @@ struct Game {
 struct Library {
     arena: Vec<u8>,
     games: Vec<Game>,
-    local_count: usize,
+    installed_count: usize,
     nps_count: usize,
     storage_device: &'static str,
     index_error: Option<String>,
+    catalog_error: Option<String>,
 }
 
 fn arena_text(arena: &[u8], text: TextRef) -> &str {
@@ -108,10 +117,11 @@ impl Library {
         Self {
             arena: Vec::new(),
             games: Vec::new(),
-            local_count: 0,
+            installed_count: 0,
             nps_count: 0,
             storage_device: "ms0:",
             index_error: None,
+            catalog_error: None,
         }
     }
 
@@ -487,6 +497,8 @@ fn scan_dir(library: &mut Library, dir: &str, depth: usize) {
             has_eboot_old,
             size: entry.size,
             source: Source::Local,
+            install_path: path,
+            install_kind: Some(InstallKind::Iso),
         });
     }
 }
@@ -513,14 +525,84 @@ fn nps_region(label: &str, title_id: &str) -> Region {
     }
 }
 
-fn local_iso_matches(path: &str, title_id: &str) -> bool {
-    let Some(name) = path
-        .strip_prefix("ms0:/ISO/")
-        .or_else(|| path.strip_prefix("ef0:/ISO/"))
-    else {
-        return false;
-    };
-    name.strip_suffix(".iso") == Some(title_id)
+fn canonical_title_eq(a: &str, b: &str) -> bool {
+    let mut ai = a
+        .bytes()
+        .filter(|&byte| byte != b'-')
+        .map(|byte| byte.to_ascii_uppercase());
+    let mut bi = b
+        .bytes()
+        .filter(|&byte| byte != b'-')
+        .map(|byte| byte.to_ascii_uppercase());
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
+}
+
+fn local_image_matches(path: &str, title_id: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
+    canonical_title_eq(stem, title_id)
+}
+
+fn detect_storage_device() -> &'static str {
+    for device in ["ms0:", "ef0:"] {
+        let root = device.trim_end_matches(':');
+        let app_eboot = format!("{root}:/PSP/GAME/pkgp/EBOOT.PBP");
+        let psp_game = format!("{root}:/PSP/GAME");
+        if sysio::exists(&app_eboot) || sysio::exists(&psp_game) {
+            return device;
+        }
+    }
+    for device in ["ms0:", "ef0:"] {
+        if sysio::exists(&download::index_path(device)) || sysio::exists(&download::iso_dir(device))
+        {
+            return device;
+        }
+    }
+    "ms0:"
+}
+
+fn catalog_exists_any() -> bool {
+    ["ms0:", "ef0:"]
+        .iter()
+        .any(|device| sysio::file_size(&download::index_path(device)).is_some_and(|size| size > 0))
+}
+
+fn scan_installed_pbps(library: &mut Library) -> Vec<(TextRef, TextRef)> {
+    let mut installed = Vec::new();
+    for device in ["ms0:", "ef0:"] {
+        let dir = format!("{}/PSP/GAME", device.trim_end_matches('/'));
+        let Ok(entries) = sysio::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            if !entry.is_dir {
+                continue;
+            }
+            let path = format!("{dir}/{}/EBOOT.PBP", entry.name);
+            if !sysio::exists(&path) {
+                continue;
+            }
+            let Some(file) = File::open(&path) else {
+                continue;
+            };
+            let Some(info) = gameinfo::read_pbp(&file) else {
+                continue;
+            };
+            let Some(title_id) = info.title_id.as_deref() else {
+                continue;
+            };
+            let title_id = library.intern(title_id);
+            let path = library.intern(&path);
+            installed.push((title_id, path));
+        }
+    }
+    installed
 }
 
 fn load_library() -> Library {
@@ -528,12 +610,12 @@ fn load_library() -> Library {
     for root in ["ms0:/ISO", "ef0:/ISO"] {
         scan_dir(&mut library, root, 0);
     }
-    library.local_count = library.games.len();
-    library.storage_device = if sysio::exists("ms0:/") {
-        "ms0:"
-    } else {
-        "ef0:"
-    };
+    library.storage_device = detect_storage_device();
+
+    let installed_pbps = scan_installed_pbps(&mut library);
+    let mut consumed = Vec::new();
+    consumed.resize(library.games.len(), false);
+    let mut catalog_games = Vec::new();
 
     for device in ["ms0:", "ef0:"] {
         let path = download::index_path(device);
@@ -570,18 +652,41 @@ fn load_library() -> Library {
                     if item.title_id.is_empty() {
                         continue;
                     }
-                    // If the game is already installed under ISO/, the local
-                    // scan above lists it; do not show a duplicate download
-                    // entry.
-                    let installed = library.games.iter().any(|game| {
-                        matches!(game.source, Source::Local)
-                            && local_iso_matches(library.text(game.path), item.title_id)
-                    });
-                    if installed {
-                        continue;
-                    }
                     if item.url.is_empty() || item.size == 0 {
                         continue;
+                    }
+
+                    let mut install_path = TextRef::EMPTY;
+                    let mut install_kind = None;
+                    let mut has_eboot_old = false;
+
+                    for (index, game) in library.games.iter().enumerate() {
+                        if consumed.get(index).copied().unwrap_or(false)
+                            || !matches!(game.source, Source::Local)
+                        {
+                            continue;
+                        }
+                        let game_id = game.title_id.map(|id| library.text(id)).unwrap_or("");
+                        let matches_id =
+                            !game_id.is_empty() && canonical_title_eq(game_id, item.title_id);
+                        let matches_name =
+                            local_image_matches(library.text(game.path), item.title_id);
+                        if matches_id || matches_name {
+                            consumed[index] = true;
+                            install_path = game.path;
+                            install_kind = Some(InstallKind::Iso);
+                            has_eboot_old = game.has_eboot_old;
+                            break;
+                        }
+                    }
+                    if install_kind.is_none() {
+                        for &(id, path) in &installed_pbps {
+                            if canonical_title_eq(library.text(id), item.title_id) {
+                                install_path = path;
+                                install_kind = Some(InstallKind::Pbp);
+                                break;
+                            }
+                        }
                     }
 
                     let region = nps_region(item.region, item.title_id);
@@ -593,22 +698,39 @@ fn load_library() -> Library {
                     let title_id = library.intern(item.title_id);
                     let name = library.intern(name_text);
                     let url = library.intern(item.url);
-                    library.games.push(Game {
+                    catalog_games.push(Game {
                         path: TextRef::EMPTY,
                         name,
                         title_id: Some(title_id),
                         region,
-                        has_eboot_old: false,
+                        has_eboot_old,
                         size: item.size,
                         source: Source::Nps { url },
+                        install_path,
+                        install_kind,
                     });
-                    library.nps_count += 1;
+                    if install_kind.is_none() {
+                        library.nps_count += 1;
+                    }
                 }
             }
             Err(err) => library.index_error = Some(format!("PSP_GAMES.tsv: {err}")),
         }
         break;
     }
+
+    let mut index = 0usize;
+    library.games.retain(|_| {
+        let keep = !consumed.get(index).copied().unwrap_or(false);
+        index += 1;
+        keep
+    });
+    library.games.extend(catalog_games);
+    library.installed_count = library
+        .games
+        .iter()
+        .filter(|game| game.install_kind.is_some())
+        .count();
 
     let arena = &library.arena;
     library.games.sort_unstable_by(|a, b| {
@@ -873,11 +995,14 @@ fn draw_header(
     let tabs_end = tx.saturating_sub(12);
 
     let count = if library.index_error.is_some() {
-        format!("{} ISO  NPS error", library.local_count)
+        format!("{} INSTALLED  NPS error", library.installed_count)
     } else if library.nps_count > 0 {
-        format!("{} ISO  {} NPS", library.local_count, library.nps_count)
+        format!(
+            "{} INSTALLED  {} NPS",
+            library.installed_count, library.nps_count
+        )
     } else {
-        format!("{} ISO", library.local_count)
+        format!("{} INSTALLED", library.installed_count)
     };
     let count_color = if library.index_error.is_some() {
         ui::COLOR_WARN
@@ -1196,6 +1321,303 @@ fn draw_empty_state(screen: &Screen, title: &str, detail1: &str, detail2: &str, 
     }
 }
 
+enum CatalogFetch {
+    Fetched(usize),
+    Skipped,
+    Failed(String),
+}
+
+fn circle_pressed() -> bool {
+    read_buttons().contains(sys::CtrlButtons::CIRCLE)
+}
+
+fn draw_setup_header(screen: &Screen) {
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, HEADER_H, ui::rgb(3, 10, 24), 180);
+    screen.fill_rect_alpha(0, HEADER_H - 1, ui::WIDTH, 1, ui::rgb(112, 178, 245), 95);
+    draw_logo(screen, 8, 2);
+    screen.text(28, 2, "pkgp", ui::COLOR_TEXT, ui::COLOR_HEADER);
+    let label = "FIRST BOOT SETUP";
+    let width = screen.text_width(label);
+    screen.text(
+        ui::WIDTH.saturating_sub(12 + width),
+        2,
+        label,
+        ui::COLOR_DIM,
+        ui::COLOR_HEADER,
+    );
+}
+
+fn draw_catalog_progress(screen: &Screen, phase: &str, bytes: u64, frame: u32) {
+    screen.draw_background(frame as usize % ui::WIDTH, frame);
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 8, 18), 72);
+    draw_setup_header(screen);
+
+    let px = 54;
+    let py = 62;
+    let pw = 372;
+    screen.fill_rounded_rect_alpha(px, py, pw, 134, 11, ui::rgb(6, 15, 32), 218);
+    screen.fill_rounded_rect(px + 16, py + 16, 3, 18, 1, ui::COLOR_ACCENT);
+    screen.text(px + 26, py + 14, phase, ui::COLOR_ACCENT, ui::COLOR_BG);
+    draw_truncated(
+        screen,
+        px + 16,
+        py + 42,
+        "NoPayStation PSP_GAMES.tsv",
+        pw - 32,
+        ui::COLOR_TEXT,
+        ui::COLOR_BG,
+    );
+    draw_truncated(
+        screen,
+        px + 16,
+        py + 64,
+        "Fetched automatically on first launch.",
+        pw - 32,
+        ui::COLOR_DIM,
+        ui::COLOR_BG,
+    );
+    let status = if bytes == 0 {
+        String::from("Ready to download")
+    } else {
+        format!("{} received", human_size_compact(bytes))
+    };
+    screen.text(px + 16, py + 84, &status, ui::COLOR_DIM, ui::COLOR_BG);
+    let bar_x = px + 16;
+    let bar_y = py + 106;
+    let bar_w = pw - 32;
+    let bar_h = 12;
+    screen.fill_rounded_rect_alpha(bar_x, bar_y, bar_w, bar_h, 6, ui::rgb(5, 12, 26), 225);
+    let segment = 76usize.min(bar_w);
+    let travel = bar_w.saturating_sub(segment);
+    let pos = if travel > 0 {
+        (frame as usize * 4) % (travel + 1)
+    } else {
+        0
+    };
+    screen.fill_rounded_rect_gradient(
+        bar_x + pos,
+        bar_y,
+        segment,
+        bar_h,
+        6,
+        ui::rgb(70, 170, 255),
+        ui::rgb(124, 232, 214),
+    );
+
+    let label = "Skip";
+    let hint_w = screen.button_hint_width(label);
+    screen.button_hint(
+        (ui::WIDTH.saturating_sub(hint_w)) / 2,
+        212,
+        ui::ButtonIcon::Circle,
+        label,
+        ui::COLOR_TEXT,
+    );
+}
+
+fn draw_catalog_error(screen: &Screen, message: &str, frame: u32) {
+    screen.draw_background(frame as usize % ui::WIDTH, frame);
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(20, 4, 10), 120);
+    draw_setup_header(screen);
+
+    let px = 54;
+    let py = 52;
+    let pw = 372;
+    screen.fill_rounded_rect_alpha(px, py, pw, 154, 11, ui::rgb(34, 9, 18), 225);
+    screen.fill_rounded_rect(px + 16, py + 14, 3, 18, 1, ui::COLOR_WARN);
+    screen.text(
+        px + 26,
+        py + 14,
+        "Could not fetch game list",
+        ui::COLOR_WARN,
+        ui::COLOR_ERROR_BG,
+    );
+    draw_truncated(
+        screen,
+        px + 16,
+        py + 44,
+        message,
+        pw - 32,
+        ui::COLOR_TEXT,
+        ui::COLOR_ERROR_BG,
+    );
+    draw_truncated(
+        screen,
+        px + 16,
+        py + 72,
+        "Connect to Wi-Fi in PSP Network Settings,",
+        pw - 32,
+        ui::COLOR_DIM,
+        ui::COLOR_ERROR_BG,
+    );
+    draw_truncated(
+        screen,
+        px + 16,
+        py + 94,
+        "then retry. Local ISOs still work.",
+        pw - 32,
+        ui::COLOR_DIM,
+        ui::COLOR_ERROR_BG,
+    );
+    screen.text(
+        px + 16,
+        py + 122,
+        "You can fetch it later with Triangle.",
+        ui::COLOR_DIM,
+        ui::COLOR_ERROR_BG,
+    );
+
+    let gap = 18;
+    let retry_w = screen.button_hint_width("Retry");
+    let skip_w = screen.button_hint_width("Skip");
+    let total = retry_w + gap + skip_w;
+    let mut x = ui::WIDTH.saturating_sub(total) / 2;
+    x = screen.button_hint(x, 220, ui::ButtonIcon::Cross, "Retry", ui::COLOR_TEXT) + gap;
+    let _ = screen.button_hint(x, 220, ui::ButtonIcon::Circle, "Skip", ui::COLOR_TEXT);
+}
+
+fn fetch_catalog(screen: &Screen, device: &'static str) -> CatalogFetch {
+    let app_dir = download::app_dir(device);
+    if !sysio::mkdir_all(&app_dir) {
+        return CatalogFetch::Failed(format!("Could not create {app_dir}"));
+    }
+    let part = download::index_part_path(device);
+    let final_path = download::index_path(device);
+    let _ = sysio::remove(&part);
+
+    draw_catalog_progress(screen, "Preparing network...", 0, 0);
+    screen.present();
+    let mut client = match HttpClient::new() {
+        Ok(client) => client,
+        Err(err) => return CatalogFetch::Failed(format!("{err}")),
+    };
+    draw_catalog_progress(screen, "Waiting for Wi-Fi...", 0, 0);
+    screen.present();
+
+    let mut progress_canceled = false;
+    let mut wait_canceled = false;
+    let mut too_large = false;
+    let mut last_progress = 0i64;
+    let mut on_progress = |done: u64, _total: u64| -> bool {
+        if circle_pressed() {
+            progress_canceled = true;
+            return false;
+        }
+        if done > MAX_INDEX_SIZE as u64 {
+            too_large = true;
+            return false;
+        }
+        let now = now_us();
+        if done == 0 || now.saturating_sub(last_progress) >= 100_000 {
+            last_progress = now;
+            draw_catalog_progress(
+                screen,
+                "Downloading game list...",
+                done,
+                (now / 16_667) as u32,
+            );
+            screen.present();
+        }
+        true
+    };
+    let mut last_wait = now_us().saturating_sub(200_000);
+    let mut wait_frame = 0u32;
+    let mut should_cancel = || {
+        if circle_pressed() {
+            wait_canceled = true;
+            return true;
+        }
+        let now = now_us();
+        if now.saturating_sub(last_wait) >= 120_000 {
+            last_wait = now;
+            wait_frame = wait_frame.wrapping_add(1);
+            draw_catalog_progress(screen, "Waiting for Wi-Fi...", 0, wait_frame);
+            screen.present();
+        }
+        false
+    };
+    let result = client.download_to_file(
+        download::NPS_CATALOG_URL,
+        &part,
+        0,
+        &mut on_progress,
+        &mut should_cancel,
+    );
+    drop(client);
+
+    if progress_canceled || wait_canceled {
+        let _ = sysio::remove(&part);
+        return CatalogFetch::Skipped;
+    }
+    if too_large {
+        let _ = sysio::remove(&part);
+        return CatalogFetch::Failed(String::from("Game list is larger than 4 MB"));
+    }
+    if let Err(err) = result {
+        let _ = sysio::remove(&part);
+        return CatalogFetch::Failed(format!("{err}"));
+    }
+
+    let Some(size) = sysio::file_size(&part) else {
+        let _ = sysio::remove(&part);
+        return CatalogFetch::Failed(String::from("Downloaded file is missing"));
+    };
+    if size == 0 || size > MAX_INDEX_SIZE as u64 {
+        let _ = sysio::remove(&part);
+        return CatalogFetch::Failed(String::from("Downloaded file has an invalid size"));
+    }
+    let Some(mut file) = File::open(&part) else {
+        let _ = sysio::remove(&part);
+        return CatalogFetch::Failed(String::from("Could not open downloaded list"));
+    };
+    let mut bytes = Vec::with_capacity(size as usize);
+    if !file.read_to_end(&mut bytes) {
+        let _ = sysio::remove(&part);
+        return CatalogFetch::Failed(String::from("Could not read downloaded list"));
+    }
+    drop(file);
+    let entry_count = match core::str::from_utf8(&bytes) {
+        Ok(text) => match nps::parse(text) {
+            Ok(items) => items
+                .iter()
+                .filter(|item| !item.title_id.is_empty() && !item.url.is_empty() && item.size > 0)
+                .count(),
+            Err(_) => 0,
+        },
+        Err(_) => 0,
+    };
+    if entry_count == 0 {
+        let _ = sysio::remove(&part);
+        return CatalogFetch::Failed(String::from("Downloaded file is not a valid PSP_GAMES.tsv"));
+    }
+    if sysio::exists(&final_path) {
+        let _ = sysio::remove(&final_path);
+    }
+    if !sysio::rename(&part, &final_path) {
+        let _ = sysio::remove(&part);
+        return CatalogFetch::Failed(String::from("Could not save PSP_GAMES.tsv"));
+    }
+    CatalogFetch::Fetched(entry_count)
+}
+
+fn catalog_failure_choice(screen: &Screen, message: &str) -> bool {
+    let mut prev = read_buttons();
+    let mut frame = 0u32;
+    loop {
+        let now = read_buttons();
+        if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
+            return true;
+        }
+        if just_pressed(now, prev, sys::CtrlButtons::CIRCLE) {
+            return false;
+        }
+        draw_catalog_error(screen, message, frame);
+        screen.present();
+        frame = frame.wrapping_add(1);
+        prev = now;
+    }
+}
+
 fn animate_row_highlight(current: i32, target: i32) -> i32 {
     let diff = target - current;
     if diff == 0 {
@@ -1301,6 +1723,14 @@ fn draw_library(
                 "or Triangle to rescan the library",
                 ui::COLOR_WARN,
             );
+        } else if let Some(err) = &library.catalog_error {
+            draw_empty_state(
+                screen,
+                "No catalog yet",
+                err,
+                "Press Triangle to fetch it again",
+                ui::COLOR_WARN,
+            );
         } else if let Some(err) = &library.index_error {
             draw_empty_state(
                 screen,
@@ -1390,9 +1820,10 @@ fn draw_library(
                 row_bg,
             );
 
-            let is_queued = queued_index(queue, library, game).is_some();
-            let local_iso = if is_local {
-                Some(library.text(game.path))
+            let installed = game.install_kind.is_some();
+            let is_queued = !installed && queued_index(queue, library, game).is_some();
+            let local_iso = if game.install_kind == Some(InstallKind::Iso) {
+                Some(library.text(game.install_path))
             } else {
                 None
             };
@@ -1409,7 +1840,7 @@ fn draw_library(
                 42,
                 y,
                 icon,
-                if is_local {
+                if is_local || installed {
                     ui::COLOR_LOCAL
                 } else {
                     ui::COLOR_NPS
@@ -1423,9 +1854,19 @@ fn draw_library(
 
             let title_x = 60;
             let size = human_size(game.size);
-            let size_w = screen.text_width(&size);
-            let size_x = ui::WIDTH.saturating_sub(16 + size_w);
-            let title_width = size_x.saturating_sub(6 + title_x);
+            let right = if installed { "INSTALLED" } else { &size };
+            let right_color = if installed {
+                if is_selected {
+                    ui::COLOR_SELECTED_TEXT
+                } else {
+                    ui::COLOR_LOCAL
+                }
+            } else {
+                dim_fg
+            };
+            let right_w = screen.text_width(right);
+            let right_x = ui::WIDTH.saturating_sub(16 + right_w);
+            let title_width = right_x.saturating_sub(6 + title_x);
             draw_truncated(
                 screen,
                 title_x,
@@ -1435,7 +1876,7 @@ fn draw_library(
                 title_fg,
                 row_bg,
             );
-            screen.text(size_x, y, &size, dim_fg, row_bg);
+            screen.text(right_x, y, right, right_color, row_bg);
         }
 
         if visible.len() > VISIBLE_ROWS {
@@ -1471,9 +1912,13 @@ fn draw_library(
             screen.text(x, DETAIL_Y, id_text, ui::COLOR_ACCENT, ui::COLOR_FOOTER);
             x += screen.text_width(id_text) + 7;
         }
-        let (detail, detail_color) = match game.source {
-            Source::Local => (library.text(game.path), ui::COLOR_DIM),
-            Source::Nps { url } => (library.text(url), ui::COLOR_NPS),
+        let (detail, detail_color) = if game.install_kind.is_some() {
+            (library.text(game.install_path), ui::COLOR_LOCAL)
+        } else {
+            match game.source {
+                Source::Local => (library.text(game.path), ui::COLOR_DIM),
+                Source::Nps { url } => (library.text(url), ui::COLOR_NPS),
+            }
         };
         draw_truncated(
             screen,
@@ -1496,16 +1941,15 @@ fn draw_library(
 
     if let Some(&index) = visible.get(selected) {
         let game = &library.games[index];
-        let is_local = matches!(game.source, Source::Local);
         let queued = queued_status(queue, library, game);
-        let (action_label, action_color) = if is_local {
-            ("Launch", ui::COLOR_TEXT)
-        } else {
-            match queued {
+        let (action_label, action_color) = match game.install_kind {
+            Some(InstallKind::Iso) => ("Launch", ui::COLOR_TEXT),
+            Some(InstallKind::Pbp) => ("Installed", ui::COLOR_DIM),
+            None => match queued {
                 None => ("Queue", ui::COLOR_TEXT),
                 Some(status) if status_removable(status) => ("Unqueue", ui::COLOR_ACCENT),
                 Some(_) => ("Active", ui::COLOR_DIM),
-            }
+            },
         };
         let gap = 8;
         let mut cx = 10;
@@ -1669,6 +2113,14 @@ fn draw_search(
                 "Press Cross to edit your search",
                 ui::COLOR_WARN,
             );
+        } else if let Some(err) = &library.catalog_error {
+            draw_empty_state(
+                screen,
+                "No catalog yet",
+                err,
+                "Press Triangle to fetch it again",
+                ui::COLOR_WARN,
+            );
         } else if library.index_error.is_some() {
             draw_empty_state(
                 screen,
@@ -1713,8 +2165,9 @@ fn draw_search(
                 badge_fg,
                 ui::COLOR_PANEL,
             );
-            let local_iso = if is_local {
-                Some(library.text(game.path))
+            let installed = game.install_kind.is_some();
+            let local_iso = if game.install_kind == Some(InstallKind::Iso) {
+                Some(library.text(game.install_path))
             } else {
                 None
             };
@@ -1731,25 +2184,36 @@ fn draw_search(
                 42,
                 y,
                 icon,
-                if is_local {
+                if is_local || installed {
                     ui::COLOR_LOCAL
                 } else {
                     ui::COLOR_NPS
                 },
             );
             let size = human_size(game.size);
-            let size_w = screen.text_width(&size);
-            let size_x = ui::WIDTH.saturating_sub(16 + size_w);
+            let right = if installed { "INSTALLED" } else { &size };
+            let right_w = screen.text_width(right);
+            let right_x = ui::WIDTH.saturating_sub(16 + right_w);
             draw_truncated(
                 screen,
                 60,
                 y,
                 library.text(game.name),
-                size_x.saturating_sub(66),
+                right_x.saturating_sub(66),
                 ui::COLOR_TEXT,
                 ui::COLOR_PANEL,
             );
-            screen.text(size_x, y, &size, ui::COLOR_DIM, ui::COLOR_PANEL);
+            screen.text(
+                right_x,
+                y,
+                right,
+                if installed {
+                    ui::COLOR_LOCAL
+                } else {
+                    ui::COLOR_DIM
+                },
+                ui::COLOR_PANEL,
+            );
         }
     }
 
@@ -2899,6 +3363,56 @@ fn reload_library_preserving(
     *highlight_fp = (*selected).saturating_sub(*scroll) as i32 * 16;
 }
 
+fn rescan_library_with_catalog(
+    screen: &Screen,
+    library: &mut Library,
+    sort: SortOrder,
+    query: &str,
+    region_filter: Option<Region>,
+    visible: &mut Vec<usize>,
+    selected: &mut usize,
+    scroll: &mut usize,
+    highlight_fp: &mut i32,
+) -> (String, u32) {
+    if !catalog_exists_any() {
+        let device = detect_storage_device();
+        match fetch_catalog(screen, device) {
+            CatalogFetch::Fetched(count) => {
+                reload_library_preserving(
+                    library,
+                    sort,
+                    query,
+                    region_filter,
+                    visible,
+                    selected,
+                    scroll,
+                    highlight_fp,
+                );
+                with_queue(|q| q.icons.retry_missing());
+                (format!("Catalog fetched: {count} entries"), ui::COLOR_LOCAL)
+            }
+            CatalogFetch::Skipped => (String::from("Catalog fetch skipped"), ui::COLOR_DIM),
+            CatalogFetch::Failed(message) => {
+                library.catalog_error = Some(message);
+                (String::from("Catalog fetch failed"), ui::COLOR_WARN)
+            }
+        }
+    } else {
+        reload_library_preserving(
+            library,
+            sort,
+            query,
+            region_filter,
+            visible,
+            selected,
+            scroll,
+            highlight_fp,
+        );
+        with_queue(|q| q.icons.retry_missing());
+        (String::from("Library rescanned"), ui::COLOR_ACCENT)
+    }
+}
+
 pub fn run() {
     unsafe {
         sys::sceCtrlSetSamplingCycle(0);
@@ -2907,7 +3421,45 @@ pub fn run() {
     init_queue_sync();
 
     let screen = Screen::new();
+
+    // First boot: fetch the official NoPayStation PSP catalog when no index exists.
+    let mut startup_notice: Option<(String, u32)> = None;
+    let mut startup_catalog_error: Option<String> = None;
+    if !catalog_exists_any() {
+        let device = detect_storage_device();
+        loop {
+            match fetch_catalog(&screen, device) {
+                CatalogFetch::Fetched(count) => {
+                    startup_notice =
+                        Some((format!("Catalog fetched: {count} entries"), ui::COLOR_LOCAL));
+                    break;
+                }
+                CatalogFetch::Skipped => {
+                    startup_notice = Some((
+                        String::from("Catalog skipped - Triangle retries"),
+                        ui::COLOR_DIM,
+                    ));
+                    break;
+                }
+                CatalogFetch::Failed(message) => {
+                    if catalog_failure_choice(&screen, &message) {
+                        continue;
+                    }
+                    startup_notice = Some((
+                        String::from("Catalog skipped - Triangle retries"),
+                        ui::COLOR_WARN,
+                    ));
+                    startup_catalog_error = Some(message);
+                    break;
+                }
+            }
+        }
+    }
+
     let mut library = load_library();
+    if let Some(message) = startup_catalog_error {
+        library.catalog_error = Some(message);
+    }
     with_queue(|q| q.storage_device = library.storage_device);
     spawn_icon_worker();
     let mut query = String::new();
@@ -2921,7 +3473,11 @@ pub fn run() {
     let mut queue_selected = 0usize;
     let mut queue_scroll = 0usize;
     let mut queue_highlight_fp = 0i32;
-    let mut toast: Option<Toast> = None;
+    let mut toast: Option<Toast> = startup_notice.map(|(text, color)| Toast {
+        text,
+        color,
+        until: now_us() + 2_500_000,
+    });
     let mut seen_done_generation = with_queue(|q| q.done_generation);
     let mut prev = sys::CtrlButtons::empty();
     let mut state = State::Normal;
@@ -3020,7 +3576,8 @@ pub fn run() {
                         changed = true;
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
-                        reload_library_preserving(
+                        let (message, color) = rescan_library_with_catalog(
+                            &screen,
                             &mut library,
                             sort,
                             &query,
@@ -3030,90 +3587,88 @@ pub fn run() {
                             &mut scroll,
                             &mut highlight_fp,
                         );
-                        with_queue(|q| q.icons.retry_missing());
-                        set_toast(
-                            &mut toast,
-                            String::from("Library rescanned"),
-                            ui::COLOR_ACCENT,
-                        );
+                        set_toast(&mut toast, message, color);
                         changed = true;
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
                         changed = true;
                         if let Some(&game_index) = visible.get(selected) {
                             let game = library.games[game_index];
-                            match game.source {
-                                Source::Local => {
-                                    let path = String::from(library.text(game.path));
-                                    let name = String::from(library.text(game.name));
-                                    draw_launching_local(&screen, &name, &path);
-                                    screen.present();
-                                    let title_id = game.title_id.map(|id| library.text(id));
-                                    let code =
-                                        systemctrl::launch_iso(&path, game.has_eboot_old, title_id);
-                                    state = State::LaunchFailed(code);
+                            if game.install_kind == Some(InstallKind::Iso) {
+                                let path = String::from(library.text(game.install_path));
+                                let name = String::from(library.text(game.name));
+                                draw_launching_local(&screen, &name, &path);
+                                screen.present();
+                                let title_id = game.title_id.map(|id| library.text(id));
+                                let code =
+                                    systemctrl::launch_iso(&path, game.has_eboot_old, title_id);
+                                state = State::LaunchFailed(code);
+                            } else if game.install_kind == Some(InstallKind::Pbp) {
+                                set_toast(
+                                    &mut toast,
+                                    String::from("Installed EBOOT - launch it from the PSP XMB"),
+                                    ui::COLOR_DIM,
+                                );
+                            } else if let Source::Nps { url } = game.source {
+                                let title_id = game
+                                    .title_id
+                                    .map(|id| String::from(library.text(id)))
+                                    .unwrap_or_default();
+                                if title_id.is_empty() {
+                                    continue;
                                 }
-                                Source::Nps { url } => {
-                                    let title_id = game
-                                        .title_id
-                                        .map(|id| String::from(library.text(id)))
-                                        .unwrap_or_default();
-                                    if title_id.is_empty() {
-                                        continue;
-                                    }
-                                    let existing_status = with_queue(|q| {
-                                        q.items
-                                            .iter()
-                                            .find(|item| item.title_id == title_id)
-                                            .map(|item| item.status)
-                                    });
-                                    if let Some(status) = existing_status {
-                                        if status_removable(status) {
-                                            let len = with_queue(|q| {
-                                                q.items.retain(|item| item.title_id != title_id);
-                                                q.items.len()
-                                            });
-                                            if queue_selected >= len {
-                                                queue_selected = len.saturating_sub(1);
-                                            }
-                                            adjust_scroll(&mut queue_scroll, queue_selected, len);
-                                            set_toast(
-                                                &mut toast,
-                                                format!("Removed: {}", library.text(game.name)),
-                                                ui::COLOR_ACCENT,
-                                            );
-                                        } else {
-                                            set_toast(
-                                                &mut toast,
-                                                String::from("Active transfer - open Queue tab"),
-                                                ui::COLOR_WARN,
-                                            );
+                                let existing_status = with_queue(|q| {
+                                    q.items
+                                        .iter()
+                                        .find(|item| item.title_id == title_id)
+                                        .map(|item| item.status)
+                                });
+                                if let Some(status) = existing_status {
+                                    if status_removable(status) {
+                                        let len = with_queue(|q| {
+                                            q.items.retain(|item| item.title_id != title_id);
+                                            q.items.len()
+                                        });
+                                        if queue_selected >= len {
+                                            queue_selected = len.saturating_sub(1);
                                         }
+                                        adjust_scroll(&mut queue_scroll, queue_selected, len);
+                                        set_toast(
+                                            &mut toast,
+                                            format!("Removed: {}", library.text(game.name)),
+                                            ui::COLOR_ACCENT,
+                                        );
                                     } else {
-                                        let item = QueueItem {
-                                            id: 0,
-                                            title_id,
-                                            name: String::from(library.text(game.name)),
-                                            url: String::from(library.text(url)),
-                                            size: game.size,
-                                            status: QueueStatus::Queued,
-                                            done: 0,
-                                            total: game.size,
-                                            error: None,
-                                        };
-                                        if push_queue_item(item, library.storage_device) {
-                                            set_toast(
-                                                &mut toast,
-                                                format!("Queued: {}", library.text(game.name)),
-                                                ui::COLOR_ACCENT,
-                                            );
-                                        } else {
-                                            set_toast(
-                                                &mut toast,
-                                                String::from("Queue is full (32 items)"),
-                                                ui::COLOR_WARN,
-                                            );
-                                        }
+                                        set_toast(
+                                            &mut toast,
+                                            String::from("Active transfer - open Queue tab"),
+                                            ui::COLOR_WARN,
+                                        );
+                                    }
+                                } else {
+                                    let item = QueueItem {
+                                        id: 0,
+                                        title_id,
+                                        name: String::from(library.text(game.name)),
+                                        url: String::from(library.text(url)),
+                                        size: game.size,
+                                        status: QueueStatus::Queued,
+                                        done: 0,
+                                        total: game.size,
+                                        error: None,
+                                    };
+                                    if push_queue_item(item, library.storage_device) {
+                                        set_toast(
+                                            &mut toast,
+                                            format!("Queued: {}", library.text(game.name)),
+                                            ui::COLOR_ACCENT,
+                                        );
+                                    } else {
+                                        set_toast(
+                                            &mut toast,
+                                            String::from("Queue is full (32 items)"),
+                                            ui::COLOR_WARN,
+                                        );
                                     }
                                 }
                             }
@@ -3176,7 +3731,8 @@ pub fn run() {
                         }
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
-                        reload_library_preserving(
+                        let (message, color) = rescan_library_with_catalog(
+                            &screen,
                             &mut library,
                             sort,
                             &query,
@@ -3186,12 +3742,7 @@ pub fn run() {
                             &mut scroll,
                             &mut highlight_fp,
                         );
-                        with_queue(|q| q.icons.retry_missing());
-                        set_toast(
-                            &mut toast,
-                            String::from("Library rescanned"),
-                            ui::COLOR_ACCENT,
-                        );
+                        set_toast(&mut toast, message, color);
                         changed = true;
                     }
                     if just_pressed(now, prev, sys::CtrlButtons::CIRCLE) {

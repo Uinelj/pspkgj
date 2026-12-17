@@ -4,6 +4,7 @@ extern crate alloc;
 
 use alloc::borrow::ToOwned;
 use alloc::string::String;
+use alloc::vec;
 
 use crate::iso9660::{self, ReadAt};
 use crate::sfo;
@@ -86,6 +87,61 @@ pub fn read<R: ReadAt + ?Sized>(r: &R) -> Result<GameInfo, iso9660::Error> {
     Ok(info)
 }
 
+/// Reads a `PARAM.SFO` title ID from a `PSP/GAME/<folder>/EBOOT.PBP`.
+///
+/// PBP files have a 40-byte header followed by sections; the first section
+/// offset (at byte 8) points at `PARAM.SFO`, and the next offset bounds it.
+/// Returns `None` if the file is not a PBP or has no usable title ID.
+pub fn read_pbp<R: ReadAt + ?Sized>(r: &R) -> Option<GameInfo> {
+    let mut header = [0u8; 40];
+    if !read_up_to(r, 0, &mut header) {
+        return None;
+    }
+    if &header[..4] != b"\0PBP" {
+        return None;
+    }
+    let param_offset = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as u64;
+    let icon0_offset = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as u64;
+    if param_offset == 0 {
+        return None;
+    }
+    let length = if icon0_offset > param_offset {
+        (icon0_offset - param_offset).min(MAX_SFO_SIZE as u64) as usize
+    } else {
+        MAX_SFO_SIZE as usize
+    };
+    if length < 20 {
+        return None;
+    }
+    let mut sfo = vec![0u8; length];
+    let read = read_count(r, param_offset, &mut sfo);
+    if read < 20 {
+        return None;
+    }
+    sfo.truncate(read);
+    let mut info = GameInfo::default();
+    read_sfo(&sfo, &mut info);
+    (info.title_id.is_some() || info.title.is_some()).then_some(info)
+}
+
+fn read_up_to<R: ReadAt + ?Sized>(r: &R, offset: u64, buf: &mut [u8]) -> bool {
+    read_count(r, offset, buf) == buf.len()
+}
+
+fn read_count<R: ReadAt + ?Sized>(r: &R, offset: u64, buf: &mut [u8]) -> usize {
+    let mut read = 0usize;
+    while read < buf.len() {
+        let Ok(n) = r.read_at(offset + read as u64, &mut buf[read..]) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    read
+}
+
 fn read_sfo(data: &[u8], info: &mut GameInfo) {
     if let Ok(Some(sfo::Value::Str(title))) = sfo::get(data, "TITLE") {
         let title = title.trim();
@@ -128,6 +184,23 @@ mod tests {
         assert_eq!(info.title_id.as_deref(), Some("ULES-00123"));
         assert_eq!(info.title, None);
         assert!(!info.has_eboot_old);
+    }
+
+    #[test]
+    fn reads_title_id_from_pbp_header() {
+        let sfo =
+            crate::test_util::build_sfo(&[("TITLE", "Installed Game"), ("DISC_ID", "ULES-00123")]);
+        let param_offset = 40u32;
+        let icon_offset = param_offset + sfo.len() as u32;
+        let mut pbp = vec![0u8; 40];
+        pbp[..4].copy_from_slice(b"\0PBP");
+        pbp[8..12].copy_from_slice(&param_offset.to_le_bytes());
+        pbp[12..16].copy_from_slice(&icon_offset.to_le_bytes());
+        pbp.extend_from_slice(&sfo);
+        let info = read_pbp(pbp.as_slice()).unwrap();
+        assert_eq!(info.title_id.as_deref(), Some("ULES-00123"));
+        assert_eq!(info.title.as_deref(), Some("Installed Game"));
+        assert!(read_pbp(b"not a pbp".as_slice()).is_none());
     }
 
     #[test]
