@@ -1,0 +1,64 @@
+name: Build and Release PSP Homebrew
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build pkgp and create GitHub release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly (with rust-src for PSP)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Install cargo-psp
+        run: cargo install cargo-psp --version 0.2.10 --locked
+
+      - name: Run host tests
+        run: cargo host-test
+
+      - name: Build release EBOOT
+        run: cargo psp --release
+
+      - name: Stage release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/mipsel-sony-psp/release/pkgp.EBOOT.PBP "dist/pkgp-${GITHUB_REF_NAME}.EBOOT.PBP"
+          cp target/mipsel-sony-psp/release/pkgp.EBOOT.PBP "dist/pkgp.EBOOT.PBP"
+          cd dist
+          sha256sum "pkgp-${GITHUB_REF_NAME}.EBOOT.PBP" "pkgp.EBOOT.PBP" > sha256sums.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkgp-${{ github.ref_name }}
+          path: dist/
+
+      - name: Create or update GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --verify-tag \
+              --title "pkgp $TAG" \
+              --generate-notes
+          fi

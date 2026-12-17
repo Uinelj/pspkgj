@@ -46,6 +46,20 @@ The nightly toolchain prints harmless `linking abicalls code with
 non-abicalls code` warnings from `rust-lld`; upstream `rust-psp` examples
 show the same warnings with this toolchain.
 
+### Releases and CI
+
+Pushing a version tag matching `v*` (for example `v0.1`) triggers the
+`Build and Release PSP Homebrew` GitHub Actions workflow. It installs Rust
+nightly with `rust-src` plus `cargo-psp 0.2.10`, runs `cargo host-test`,
+builds the release EBOOT with `cargo psp --release`, uploads a workflow
+artifact, and creates the matching GitHub Release with:
+
+- `pkgp-<tag>.EBOOT.PBP` and `pkgp.EBOOT.PBP`
+- `sha256sums.txt`
+
+The first tagged release is `v0.1`. Install the EBOOT at
+`ms0:/PSP/GAME/pkgp/EBOOT.PBP` (or `ef0:` on a PSP Go).
+
 ## Usage
 
 ### Interface and pages
