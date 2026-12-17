@@ -396,10 +396,6 @@ fn draw_truncated(
     screen.text_truncated(x, y, text, max_width, fg, bg);
 }
 
-fn present() {
-    unsafe { sys::sceDisplayWaitVblankStart() };
-}
-
 fn now_us() -> i64 {
     unsafe { sys::sceKernelGetSystemTimeWide() }
 }
@@ -458,8 +454,15 @@ fn draw_controls(screen: &Screen, y: usize, is_nps: bool) {
     screen.text(x, y, home, ui::COLOR_DIM, ui::COLOR_FOOTER);
 }
 
-fn draw_list(screen: &Screen, library: &Library, selected: usize, scroll: usize) {
-    screen.draw_background();
+fn draw_list(
+    screen: &Screen,
+    library: &Library,
+    selected: usize,
+    scroll: usize,
+    highlight_fp: i32,
+    anim_frame: u32,
+) {
+    screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
 
     // Top bar with logo, title and library counts.
     screen.fill_rect_alpha(0, 0, ui::WIDTH, HEADER_H, ui::rgb(3, 10, 24), 165);
@@ -542,27 +545,44 @@ fn draw_list(screen: &Screen, library: &Library, selected: usize, scroll: usize)
         }
     } else {
         let end = (scroll + VISIBLE_ROWS).min(library.games.len());
+
+        // Static row shading behind the animated selection bar.
+        for row in 0..(end - scroll) {
+            if row % 2 == 1 {
+                let y = LIST_Y + row * LINE_H;
+                screen.fill_rect_alpha(10, y - 1, 450, 19, ui::rgb(255, 255, 255), 6);
+            }
+        }
+
+        // Sliding XMB-style selection bar.
+        let max_row_fp = (VISIBLE_ROWS.saturating_sub(1) as i32) * 16;
+        let row_fp = highlight_fp.clamp(0, max_row_fp);
+        let card_y = (LIST_Y as i32 - 1 + row_fp * LINE_H as i32 / 16) as usize;
+        screen.fill_rounded_rect_gradient(
+            8,
+            card_y,
+            456,
+            19,
+            6,
+            ui::rgb(55, 136, 236),
+            ui::rgb(28, 82, 176),
+        );
+        let sheen = 18 + ((anim_frame as usize * 2) % 420);
+        screen.fill_rect_alpha(sheen, card_y + 2, 34, 15, ui::rgb(255, 255, 255), 14);
+        screen.fill_rounded_rect(
+            11,
+            card_y + 3,
+            3,
+            15,
+            1,
+            ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(200, 246, 255), anim_frame),
+        );
+
         for (row, index) in (scroll..end).enumerate() {
             let game = &library.games[index];
             let y = LIST_Y + row * LINE_H;
             let is_selected = index == selected;
             let row_bg = ui::COLOR_PANEL;
-            if !is_selected && row % 2 == 1 {
-                screen.fill_rect_alpha(10, y - 1, 450, 19, ui::rgb(255, 255, 255), 6);
-            }
-            if is_selected {
-                screen.fill_rounded_rect_gradient(
-                    8,
-                    y - 1,
-                    456,
-                    19,
-                    6,
-                    ui::rgb(48, 126, 224),
-                    ui::rgb(29, 82, 171),
-                );
-                screen.fill_rounded_rect(11, y + 2, 3, 15, 1, ui::COLOR_ACCENT);
-            }
-
             let title_fg = if is_selected {
                 ui::COLOR_SELECTED_TEXT
             } else {
@@ -679,7 +699,7 @@ fn draw_list(screen: &Screen, library: &Library, selected: usize, scroll: usize)
 }
 
 fn draw_launching_common(screen: &Screen, name: &str, path: &str) {
-    screen.draw_background();
+    screen.draw_background(0, 0);
     screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 6, 14), 50);
 
     let px = 50;
@@ -740,7 +760,7 @@ fn draw_progress(
     extra: &str,
     hint: &str,
 ) {
-    screen.draw_background();
+    screen.draw_background(0, 0);
     screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 6, 14), 72);
 
     let px = 40;
@@ -825,7 +845,7 @@ fn draw_progress(
 }
 
 fn draw_problem(screen: &Screen, heading: &str, message: &str, detail: &str) {
-    screen.draw_background();
+    screen.draw_background(0, 0);
     screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(26, 4, 12), 145);
     let px = 40;
     let py = 42;
@@ -869,7 +889,7 @@ fn draw_problem(screen: &Screen, heading: &str, message: &str, detail: &str) {
 }
 
 fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i32) {
-    screen.draw_background();
+    screen.draw_background(0, 0);
     screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(26, 4, 12), 145);
     let px = 40;
     let py = 32;
@@ -957,7 +977,7 @@ impl psar::Sink for ExtractSink<'_> {
                 "",
                 "Circle Cancel",
             );
-            present();
+            self.screen.present();
         }
         Ok(())
     }
@@ -1024,7 +1044,7 @@ fn download_and_repackage(
                 "Loading PSP network modules",
                 "",
             );
-            present();
+            screen.present();
             match HttpClient::new() {
                 Ok(new_client) => *client = Some(new_client),
                 Err(err) => {
@@ -1049,7 +1069,7 @@ fn download_and_repackage(
             "",
             "Circle Cancel",
         );
-        present();
+        screen.present();
 
         let name = job.name.clone();
         let mut last_draw: Option<i64> = None;
@@ -1072,7 +1092,7 @@ fn download_and_repackage(
                 "",
                 "Circle Cancel",
             );
-            present();
+            screen.present();
             !cancel_pressed()
         };
         let mut should_cancel = || cancel_pressed();
@@ -1112,7 +1132,7 @@ fn download_and_repackage(
         "",
         "Circle Cancel",
     );
-    present();
+    screen.present();
 
     let _ = sysio::remove(&temp_iso);
     let Some(pkg_file) = File::open(&part) else {
@@ -1192,6 +1212,8 @@ pub fn run() {
     let mut state = State::List;
     let mut client: Option<HttpClient> = None;
     let mut redraw = true;
+    let mut anim_frame: u32 = 0;
+    let mut highlight_fp: i32 = 0;
 
     loop {
         let now = read_buttons();
@@ -1288,7 +1310,7 @@ pub fn run() {
                         title_id,
                     }) => {
                         draw_launching_local(&screen, &name, &path);
-                        present();
+                        screen.present();
                         let code =
                             systemctrl::launch_iso(&path, has_eboot_old, title_id.as_deref());
                         state = State::LaunchFailed(code);
@@ -1305,7 +1327,7 @@ pub fn run() {
                                     selected = pos;
                                     if let Some(game) = library.games.get(selected) {
                                         draw_launching(&screen, &library, game);
-                                        present();
+                                        screen.present();
                                         let title_id = game.title_id.map(|id| library.text(id));
                                         let code = systemctrl::launch_iso(
                                             library.text(game.path),
@@ -1343,12 +1365,32 @@ pub fn run() {
             adjust_scroll(&mut scroll, selected, library.games.len());
         }
 
+        let list_animating = matches!(&state, State::List);
+        if list_animating {
+            let target_fp = (selected.saturating_sub(scroll) as i32) * 16;
+            let diff = target_fp - highlight_fp;
+            if diff > 32 || diff < -32 {
+                highlight_fp = target_fp;
+            } else if diff > 0 {
+                highlight_fp = (highlight_fp + 4).min(target_fp);
+            } else if diff < 0 {
+                highlight_fp = (highlight_fp - 4).max(target_fp);
+            }
+        }
+
         if changed {
             redraw = true;
         }
-        if redraw {
+        if redraw || list_animating {
             match &state {
-                State::List => draw_list(&screen, &library, selected, scroll),
+                State::List => draw_list(
+                    &screen,
+                    &library,
+                    selected,
+                    scroll,
+                    highlight_fp,
+                    anim_frame,
+                ),
                 State::LaunchFailed(code) => {
                     draw_failure(&screen, &library, library.games.get(selected), *code)
                 }
@@ -1358,9 +1400,14 @@ pub fn run() {
                     detail,
                 } => draw_problem(&screen, heading, message, detail),
             }
+            screen.present();
             redraw = false;
+        } else {
+            screen.wait_vblank();
         }
-        present();
+        if list_animating {
+            anim_frame = anim_frame.wrapping_add(1);
+        }
         prev = now;
     }
 }

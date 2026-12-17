@@ -49,16 +49,19 @@ show the same warnings with this toolchain.
 
 ### Interface
 
-The library screen uses an XMB-inspired blue wave background with a compact
-top bar (logo, ISO/NPS counts), a translucent list card, colored region badges
-(local ISOs vs NPS entries), a gradient selection bar, a scrollbar, and a
-footer showing the selected title's details plus colored PSP button glyphs.
-Progress, launching and error screens use centered translucent cards over the
-same background.
+The library screen uses an animated XMB-inspired blue wave background with
+drifting light motes, a compact top bar (logo, ISO/NPS counts), a translucent
+list card, colored region badges (local ISOs vs NPS entries), a sliding
+gradient selection bar with a moving sheen, a scrollbar, and a footer showing
+the selected title's details plus colored PSP button glyphs. Progress,
+launching and error screens use centered translucent cards over the same
+background.
 
-The screen is redrawn only when input or state changes (progress cards redraw
-at a throttled interval), which keeps the UI stable in PPSSPP's software
-renderer and avoids unnecessary work on the PSP.
+Rendering is double-buffered in EDRAM: every frame is drawn into an off-screen
+VRAM buffer and flipped at vblank, so selection changes and animations do not
+tear or blink. The list redraws continuously for the animated wallpaper and
+sliding highlight, while non-list states only redraw on changes (progress cards
+redraw on their throttled callback).
 
 Put `.iso` images in `ms0:/ISO` (or `ef0:/ISO`); subdirectories are scanned up
 to four levels deep. Start **pkgp** from the PSP's Game menu.
