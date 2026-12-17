@@ -1,0 +1,25 @@
+[package]
+name = "pkgp"
+version = "0.1.0"
+edition = "2024"
+description = "A pkgj-style game launcher for the Sony PSP, built with rust-psp"
+publish = false
+
+# The `psp` crate only builds for the PSP (its build script links a MIPS
+# libunwind), so it is optional: host-side tests run with
+# `cargo host-test`, an alias defined in `.cargo/config.toml`.
+[features]
+default = ["psp"]
+psp = ["dep:psp"]
+
+[dependencies]
+psp = { version = "0.3.14", optional = true }
+
+[[bin]]
+name = "pkgp"
+path = "src/main.rs"
+required-features = ["psp"]
+
+[profile.release]
+# Keep symbols so crashes on hardware can be traced with psplink/gdb.
+debug = true

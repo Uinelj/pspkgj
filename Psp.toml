@@ -1,0 +1,2 @@
+# Options consumed by cargo-psp when it packs EBOOT.PBP.
+title = "pkgp"

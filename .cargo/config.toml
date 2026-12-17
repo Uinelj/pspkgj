@@ -1,0 +1,4 @@
+# Host-side tests only cover the platform-independent library: the `psp`
+# crate cannot be built for the host (see Cargo.toml).
+[alias]
+host-test = "test --no-default-features"
