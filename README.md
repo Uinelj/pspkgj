@@ -5,16 +5,17 @@ A pkgj-style game launcher for the Sony PSP, written in Rust with
 
 pkgp combines plain ISO 9660 images already on the Memory Stick (or PSP Go
 internal storage) with entries from a NoPayStation `PSP_GAMES.tsv` index. NPS
-entries can be downloaded over HTTP, decrypted and repackaged on-device into
-`ISO/<title-id>.iso`, then launched immediately. Local images are launched
-through the custom firmware's `SystemCtrlForUser` API, using the same launch
-sequence as ARK-4's `arkMenu`.
+entries can be queued, downloaded over HTTP, decrypted and repackaged on-device
+into `ISO/<title-id>.iso`, then launched. Local images are launched through the
+custom firmware's `SystemCtrlForUser` API, using the same launch sequence as
+ARK-4's `arkMenu`.
 
 The platform-independent core includes PSP PKG/PSAR decryption:
 AES-128/CTR/CMAC, the PSP AMCTRL block cipher, LZRC decompression, PKG header
 and item-table parsing, and streaming `USRDIR/CONTENT/EBOOT.PBP` PSAR → ISO
-extraction. The PSP binary adds the NPS index browser, resumable HTTP Range
-downloads, progress/cancel screens and on-device repackaging.
+extraction. The PSP binary adds the paginated NPS/library browser, search
+keyboard, region and sort controls, a background multi-item download queue and
+resumable HTTP Range transfers.
 
 ## Building
 
@@ -47,26 +48,51 @@ show the same warnings with this toolchain.
 
 ## Usage
 
-### Interface
+### Interface and pages
 
-The library screen uses an animated XMB-inspired blue wave background with
-drifting light motes, a compact top bar (logo, ISO/NPS counts), a translucent
-list card, colored region badges (local ISOs vs NPS entries), a sliding
-gradient selection bar with a moving sheen, a scrollbar, and a footer showing
-the selected title's details plus colored PSP button glyphs. Progress,
-launching and error screens use centered translucent cards over the same
-background.
+The UI is double-buffered in EDRAM: every frame is drawn into an off-screen
+VRAM buffer and flipped at vblank, with an animated XMB-inspired blue wave
+background, drifting motes, a sliding selection bar and a pulsing accent.
+Fonts are rendered at 2/3 of the firmware glyph size (~12 px), so 14 rows fit
+on screen while Japanese text remains readable.
 
-Rendering is double-buffered in EDRAM: every frame is drawn into an off-screen
-VRAM buffer and flipped at vblank, so selection changes and animations do not
-tear or blink. The list redraws continuously for the animated wallpaper and
-sliding highlight, while non-list states only redraw on changes (progress cards
-redraw on their throttled callback).
+The top bar has three pages — **Library**, **Search** and **Queue** — switched
+with **L/R**. It also shows a live queue status pill (`DL 43% EX 12.6M`,
+`EX 12.6M`, `2 pending`, `2 done`, `Cancelling...`) and the local/NPS counts.
+When an active transfer needs the room, the status pill takes priority and the
+count pill is hidden for that frame.
+
+The library keeps the animated list with colored region badges, a small cyan
+dot on rows that are queued, source/size details and button hints. It shows 14
+rows and supports:
+
+- **Square** cycles sort order: Name A-Z, Name Z-A, Size small, Size large,
+  Region, Title ID.
+- **Select** cycles the region filter: ALL, US, EU, JP, AS, IN.
+- **Triangle** rescans local ISOs and `PSP_GAMES.tsv`, preserving selection.
+- **Cross** on a local ISO launches it; on an NPS entry it adds/removes the
+  game from the download queue (unless that queued entry is actively
+  downloading/extracting).
+
+The **Search** page has a compact on-screen 8×5 keyboard. D-pad moves between
+keys; Cross types a character (or activates `SPACE`/`DONE`), Square deletes
+the last character, Triangle clears the query, and Done returns to the
+filtered Library. Matching is a case-insensitive substring search over game
+names and title IDs, and combines with the active region filter and sort
+order. A live preview list shows the first matches.
+
+The **Queue** page lists each queued game with a colored status badge
+(`Queued`, `Download`, `Ready`, `Extract`, `Done`, `Failed`), name and byte
+size or percentage/bytes. The selected row's details (or its error message)
+are shown in the footer. **Cross** launches a completed ISO or starts/resumes
+an idle queue; **Square** removes a queued/done/failed item; **Triangle**
+clears done and failed entries; **Circle** cancels active background
+transfers, or returns to the Library when the queue is idle.
 
 Put `.iso` images in `ms0:/ISO` (or `ef0:/ISO`); subdirectories are scanned up
 to four levels deep. Start **pkgp** from the PSP's Game menu.
 
-### NPS index and downloads
+### NPS index and background queue
 
 Place a NoPayStation `PSP_GAMES.tsv` index at:
 
@@ -79,8 +105,7 @@ a plain `http://` download link and a non-zero size are shown alongside local
 images. Unavailable catalog rows (`MISSING`, `CART ONLY`, or blank sizes) are
 skipped. Older PKG layouts without an item-table metadata entry default to
 offset 0. An NPS entry is hidden when `ms0:/ISO/<title-id>.iso` or
-`ef0:/ISO/<title-id>.iso` already exists. The combined list is sorted by
-display name.
+`ef0:/ISO/<title-id>.iso` already exists.
 
 A full NoPayStation `PSP_GAMES.tsv` has thousands of games. To stay within the
 PSP's kernel object limit — `rust-psp`'s default allocator consumes a kernel
@@ -89,15 +114,22 @@ the PSP library keeps all displayed strings in one compact arena.
 
 Text uses the PSP firmware's built-in PGF font library (`sceLibFont`),
 selecting the Japanese font (`jpn0.pgf`) so Latin, kana and kanji names render
-properly. Glyphs are rasterized once through `sceFontGetCharGlyphImage` into a
-small BMP-indexed alpha cache and blended into the framebuffer. If libfont or
-the firmware font is unavailable, pkgp falls back to its bundled 8×8 ASCII
-bitmap font (with non-ASCII characters shown as `?`).
+properly. Glyphs are rasterized once through `sceFontGetCharGlyphImage`,
+downsampled with an area/bilinear filter to the compact 2/3 size, and cached
+as 8-bit alpha bitmaps blended into the framebuffer. If libfont or the
+firmware font is unavailable, pkgp falls back to its bundled 8×8 ASCII bitmap
+font (with non-ASCII characters shown as `?`).
 
-The list shows 10 rows at the firmware font's native 18–20 px size rather than
-the earlier 22 tiny rows; this keeps Japanese glyphs readable.
+Queueing is multi-select: press Cross on several NPS entries and the queue
+starts immediately in the background. A dedicated queue-manager thread owns
+the HTTP client and downloads the next queued package while a separate
+extraction worker thread decrypts and repackages the previously downloaded
+PKG. The shared queue is protected by a PSP semaphore; the UI thread keeps
+browsing/searching and reads live status from it. While the queue is active,
+decorative redraws are paced at roughly 30 fps so the single PSP CPU still has
+time for the download/extraction threads; input-driven redraws remain prompt.
 
-Selecting an NPS entry with Cross downloads and extracts it using:
+Each item uses:
 
 - Partial package: `<device>:/PSP/GAME/pkgp/cache/<title-id>.pkg.part`
 - Temporary ISO: `<device>:/ISO/<title-id>.iso.part`
@@ -107,52 +139,47 @@ Downloads resume automatically when a partial file is present: pkgp sends an
 HTTP `Range: bytes=<offset>-` request and appends when the server replies
 `206 Partial Content`. If a server ignores Range and replies `200`, pkgp starts
 the file over from byte zero. Downloaded size is checked against the catalog
-entry. Cancelling or hitting a network error keeps the partial package for a
-future resume. A corrupt or non-resumable extraction error removes the bad
-partial package. After a successful extraction the temporary ISO is renamed
-into place, the partial package is deleted, the library is reloaded and the
-new ISO is launched automatically.
+entry. Cancelling from the Queue page stops the manager and current extraction
+and keeps partial/completed packages for a future resume; a corrupt or
+non-resumable extraction error removes the bad partial package. When an item
+finishes, the temporary ISO is renamed atomically into place, the completed
+package is removed, and the library reloads automatically while the UI keeps
+running. Completed rows remain in the queue until launched, removed or cleared.
 
 Wi-Fi uses the PSP's saved network connection through `sceNetApctl`. Only
-`http://` NPS links are supported at present.
+`http://` NPS links are supported at present. A queue run also creates the
+`ISO` and cache directories if they do not exist yet.
 
 ### Controls
 
-| Button | Action |
-| --- | --- |
-| D-Pad Up / Down | Move selection |
-| D-Pad Left / Right | Move one page |
-| Cross (X) | Launch local image, or download / extract selected NPS entry and launch it |
-| Circle | Cancel an active download or extraction |
-| Triangle | Rescan local ISOs and the NPS index |
-| Home | Exit (registered exit callback) |
+| Button | Library | Search | Queue |
+| --- | --- | --- | --- |
+| D-Pad Up / Down | Move selection | Move keyboard cursor | Move selection |
+| D-Pad Left / Right | Move one page | Move keyboard cursor | Move one page |
+| Cross | Launch local ISO / toggle NPS queue | Type selected key | Launch Done item / Start or resume idle queue |
+| Circle | — | Return to Library | Cancel active queue, or return to Library |
+| Square | Cycle sort order | Delete last character | Remove selected non-active item |
+| Triangle | Rescan library | Clear query | Clear Done and Failed items |
+| Select | Cycle region filter | — | — |
+| L / R | Switch pages (Library / Search / Queue) | Same | Same |
+| Home | Exit (registered exit callback) | Same | Same |
 
-On the list: an NPS entry has an `NPS` badge and now says `Download` in the footer; a local ISO says `Launch`.
+D-pad directions repeat while held after a short initial delay. On a launch
+failure screen, pressing Cross, Circle, Triangle or Start returns to the
+previous page; local launch failures show the error code in hex. Cancelled or
+failed queue items keep their error message, shown in the Queue footer and on
+the status badge.
 
-On a launch failure or download/extraction problem screen, pressing Cross,
-Circle, Triangle or Start returns to the list. The error screen shows the
-failure message and game name; a local launch failure shows the error code in
-hex. D-pad directions repeat while held (after a short initial delay). In
-PPSSPP's default keyboard layout, PSP Cross is **Z** and Circle is **X**; the
-`X` in the footer denotes the PSP Cross button glyph, not the keyboard X key.
+In PPSSPP's default keyboard layout, PSP Cross is **Z**, Circle is **X**,
+Square is **A**, L/R page switching works with **Q/W** in the default mapping,
+and the `X` in footer hints denotes the PSP Cross button glyph, not the
+keyboard X key.
 
 For uncompressed ISO images, pkgp reads the title and title ID from the
 image's `PARAM.SFO` and volume descriptor, shows the region derived from the
 title ID, and detects `EBOOT.OLD`. Files without readable metadata fall back to
 their filename. Other image extensions recognised by ARK-4 (`img`, `cso`,
 `zso`, `jso`, `dax`) are listed by filename and passed to the UMD driver.
-
-### Progress screens
-
-- `Connecting...` shows the selected game and byte counts once the transfer
-  begins.
-- `Downloading...` shows bytes received / total, percentage and a progress bar.
-- `Extracting ISO...` shows bytes written to the temporary ISO.
-- Circle cancels during download or extraction.
-
-Progress redraws are throttled while transferring/extracting. The release build
-is strongly recommended: in PPSSPP's software renderer, debug-build drawing is
-slow enough to show visible partial frames/tearing.
 
 ## Firmware requirements
 
@@ -202,20 +229,24 @@ pkgp falls back to its 8×8 ASCII bitmap font.
 
 Smoke tests with the release build covered:
 
-- Combined local ISO + NPS list, headers/counts, selection and footer details.
-- Full NPS download, PKG → ISO repackaging (byte-identical to the expected
-  ISO), partial cleanup and auto-launch attempt.
-- Resuming from a pre-seeded partial with `Range: bytes=<offset>-` and HTTP
-  `206`, plus restart when a server ignores Range and replies `200`.
-- Download/extraction cancellation, partial preservation and resume, including
-  a 128 MB extracted-ISO fixture to observe extraction progress.
-- HTTP error screen (404) and returning to the list; unknown-metadata fallback
-  for an image without a readable `PARAM.SFO`.
-- The live NoPayStation `PSP_GAMES.tsv` (2,463 lines, ~650 KB; 1,821
-  downloadable entries shown after filtering unavailable rows): loading,
-  sorting, paging to the bottom and Triangle rescan with selection preserved.
-  Japanese names render through the PSP firmware `jpn0.pgf` font in PPSSPP;
-  real-PSP libfont callbacks still need hardware validation.
+- Combined local ISO + NPS list, compact 14-row dense layout, headers/counts,
+  selection, sliding highlight, region filters and all sort modes.
+- Search page keyboard navigation, live name/title-ID filtering, delete/clear
+  and Done returning to the filtered Library.
+- Multi-select queueing with Cross, automatic background start, live top-bar
+  status (`DL %`, `EX bytes`, pending/done), auto-reload when ISOs complete,
+  queue removal/clearing and launching Done rows (to the emulator's launch
+  boundary).
+- Parallel pipeline: while item one extracts, item two downloads concurrently
+  from a delayed local HTTP server; top bar shows `DL ... EX ...` at the same
+  time. Cancelling from the Queue page stops both and preserves complete
+  partial packages; resuming extracts them without re-downloading.
+- Fresh memstick without `ISO/` or cache directories: queue creates the
+  directories and completes synthetic PKG → ISO extraction.
+- Full NPS download, PKG → ISO repackaging (byte-identical to expected ISO),
+  Range/resume handling, HTTP error handling, unknown-metadata fallback and
+  the live NoPayStation catalog (2,463 lines, ~650 KB; 1,821 downloadable
+  entries) with Japanese `jpn0.pgf` glyphs.
 - A real free demo from that catalog (`NPHG00061`, 14.8 MB) downloaded from
   Sony's CDN, unpacked to a 132,874,240-byte ISO whose SHA-256 matches
   reference `pkg2zip`. Older demo PKGs omit metadata entry 13; their item
@@ -227,10 +258,10 @@ PPSSPP cannot validate the final ISO mount step yet: when
 VSH), PPSSPP 2.0 routes the passed image path to `sceKernelLoadExec`, which
 tries to parse the ISO as an executable and stops with an HLE failure. The
 launch call chain reaches that point; real ISO launch, real `SystemCtrlForUser`
-imports and real Wi-Fi/APCTL timing still need ARK-4 hardware testing. PPSSPP's
-HLE HTTP stack may not deliver response data incrementally in the same way as
-hardware, so fine-grained streaming progress during the network phase is best
-verified on a real PSP.
+imports, real Wi-Fi/APCTL timing and background-thread performance still need
+ARK-4 hardware testing. PPSSPP's HLE HTTP stack may not deliver response data
+incrementally in the same way as hardware, so fine-grained streaming progress
+during the network phase is best verified on a real PSP.
 
 ## Layout
 
@@ -243,15 +274,20 @@ verified on a real PSP.
   handling, PSP AMCTRL cipher, LZRC decoder, PKG item reader, and streaming
   `EBOOT.PBP`/PSAR → ISO extraction.
 - `src/main.rs`, `src/app.rs`, `src/ui.rs`, `src/font.rs`, `src/sysio.rs`,
-  `src/systemctrl.rs`, `src/http.rs` — PSP entry point, launcher state machine,
-  framebuffer UI with procedural background/rounded cards/button glyphs,
-  firmware PGF text renderer with glyph cache and ASCII fallback, file I/O
-  wrappers, `SystemCtrlForUser` imports and the PSP HTTP Range client.
+  `src/systemctrl.rs`, `src/http.rs`, `src/worker.rs` — PSP entry point,
+  library/search/queue state machine and background manager, framebuffer UI
+  with procedural background/rounded cards/button glyphs, firmware PGF text
+  renderer with downsampled glyph cache and ASCII fallback, file I/O wrappers,
+  `SystemCtrlForUser` imports, the PSP HTTP Range client, and the extractor
+  thread wrapper.
 - `tests/real_iso.rs` — host integration test using a formatted ISO image.
 
 ## Roadmap
 
-- Add cover art and richer UI.
+- Add cached cover-art/icon thumbnails. The NPS TSV has no icon URL, so a good
+  path is a lazy async thumbnail fetcher/cache on the Memory Stick (small raw
+  bitmap thumbnails drawn from the framebuffer), with offline icon-pack support
+  rather than blocking the UI on network images.
 - Support `https://` NPS links and additional catalog metadata.
-- Verify imports, ISO mount/launch, Wi-Fi and performance on ARK-4 and other
-  CFW variants on real hardware.
+- Verify imports, ISO mount/launch, Wi-Fi, threading and performance on ARK-4
+  and other CFW variants on real hardware.

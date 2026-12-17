@@ -4,20 +4,23 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use psp::sys;
 
 use pkgp::download::{self, ResumePlan};
 use pkgp::gameinfo::{self, GameInfo};
 use pkgp::nps;
-use pkgp::pkg;
-use pkgp::psar;
 use pkgp::region::Region;
 
 use crate::http::{self, HttpClient};
 use crate::sysio::{self, File};
 use crate::systemctrl;
 use crate::ui::{self, Screen};
+use crate::worker::{ExtractWorker, Outcome};
 
 /// Image formats listed by ARK-4's launcher.
 const IMAGE_EXTENSIONS: [&str; 6] = ["iso", "img", "cso", "zso", "jso", "dax"];
@@ -28,20 +31,27 @@ const MAX_SCAN_DEPTH: usize = 4;
 /// Refuse to load absurdly large NPS indexes into memory.
 const MAX_INDEX_SIZE: u64 = 4 * 1024 * 1024;
 
-const HEADER_H: usize = 24;
-const LIST_Y: usize = 25;
-const LINE_H: usize = 20;
-const VISIBLE_ROWS: usize = 10;
-const FOOTER_Y: usize = 226;
+const HEADER_H: usize = 20;
+const BAR_Y: usize = 20;
+const BAR_H: usize = 13;
+const LIST_PANEL_Y: usize = 33;
+const LIST_PANEL_H: usize = 201;
+const LIST_Y: usize = 35;
+const LINE_H: usize = 14;
+const VISIBLE_ROWS: usize = 14;
+const FOOTER_Y: usize = 234;
+const MAX_QUEUE: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Library,
+    Search,
+    Queue,
+}
 
 enum State {
-    List,
+    Normal,
     LaunchFailed(i32),
-    DownloadFailed {
-        heading: &'static str,
-        message: String,
-        detail: String,
-    },
 }
 
 /// Byte range of a string stored in [`Library::arena`].
@@ -64,7 +74,6 @@ enum Source {
 #[derive(Clone, Copy)]
 struct Game {
     path: TextRef,
-    file_name: TextRef,
     name: TextRef,
     title_id: Option<TextRef>,
     region: Region,
@@ -117,30 +126,293 @@ impl Library {
     }
 }
 
-struct NpsJob {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortOrder {
+    NameAsc,
+    NameDesc,
+    SizeAsc,
+    SizeDesc,
+    Region,
+    TitleId,
+}
+
+impl SortOrder {
+    fn next(self) -> Self {
+        match self {
+            SortOrder::NameAsc => SortOrder::NameDesc,
+            SortOrder::NameDesc => SortOrder::SizeAsc,
+            SortOrder::SizeAsc => SortOrder::SizeDesc,
+            SortOrder::SizeDesc => SortOrder::Region,
+            SortOrder::Region => SortOrder::TitleId,
+            SortOrder::TitleId => SortOrder::NameAsc,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SortOrder::NameAsc => "Name A-Z",
+            SortOrder::NameDesc => "Name Z-A",
+            SortOrder::SizeAsc => "Size small",
+            SortOrder::SizeDesc => "Size large",
+            SortOrder::Region => "Region",
+            SortOrder::TitleId => "Title ID",
+        }
+    }
+}
+
+const REGION_FILTERS: [Option<Region>; 6] = [
+    None,
+    Some(Region::Usa),
+    Some(Region::Europe),
+    Some(Region::Japan),
+    Some(Region::Asia),
+    Some(Region::International),
+];
+
+fn region_filter_label(filter: Option<Region>) -> &'static str {
+    match filter {
+        None => "ALL",
+        Some(region) => region.code(),
+    }
+}
+
+fn next_region_filter(current: Option<Region>) -> Option<Region> {
+    let mut index = 0usize;
+    for (i, candidate) in REGION_FILTERS.iter().enumerate() {
+        if *candidate == current {
+            index = i;
+            break;
+        }
+    }
+    REGION_FILTERS[(index + 1) % REGION_FILTERS.len()]
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueStatus {
+    Queued,
+    Downloading,
+    Ready,
+    Extracting,
+    Done,
+    Failed,
+}
+
+struct QueueItem {
+    id: u32,
     title_id: String,
-    url: String,
     name: String,
+    url: String,
     size: u64,
+    status: QueueStatus,
+    done: u64,
+    total: u64,
+    error: Option<String>,
 }
 
-enum ListAction {
-    Local {
-        path: String,
-        name: String,
-        has_eboot_old: bool,
-        title_id: Option<String>,
-    },
-    Nps(NpsJob),
+impl QueueItem {
+    fn status_label(&self) -> &'static str {
+        match self.status {
+            QueueStatus::Queued => "Queued",
+            QueueStatus::Downloading => "Download",
+            QueueStatus::Ready => "Ready",
+            QueueStatus::Extracting => "Extract",
+            QueueStatus::Done => "Done",
+            QueueStatus::Failed => "Failed",
+        }
+    }
 }
 
-enum JobError {
-    Canceled,
-    Failed {
-        heading: &'static str,
-        message: String,
-        detail: String,
-    },
+struct QueueShared {
+    items: Vec<QueueItem>,
+    running: bool,
+    next_id: u32,
+    done_generation: u32,
+    storage_device: &'static str,
+}
+
+impl QueueShared {
+    const fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            running: false,
+            next_id: 1,
+            done_generation: 0,
+            storage_device: "ms0:",
+        }
+    }
+}
+
+struct SharedQueue(UnsafeCell<QueueShared>);
+unsafe impl Sync for SharedQueue {}
+
+static QUEUE_STATE: SharedQueue = SharedQueue(UnsafeCell::new(QueueShared::new()));
+static QUEUE_SEMA: AtomicI32 = AtomicI32::new(-1);
+static QUEUE_SPIN: AtomicBool = AtomicBool::new(false);
+static QUEUE_CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn init_queue_sync() -> bool {
+    let id =
+        unsafe { sys::sceKernelCreateSema(b"pkgp_queue\0".as_ptr(), 0, 1, 1, ptr::null_mut()) };
+    if id.0 < 0 {
+        return false;
+    }
+    QUEUE_SEMA.store(id.0, Ordering::Release);
+    true
+}
+
+fn lock_queue_raw() {
+    let id = QUEUE_SEMA.load(Ordering::Acquire);
+    if id >= 0 {
+        unsafe {
+            sys::sceKernelWaitSema(sys::SceUid(id), 1, ptr::null_mut());
+        }
+    } else {
+        while QUEUE_SPIN
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            unsafe {
+                sys::sceKernelDelayThread(100);
+            }
+        }
+    }
+}
+
+fn unlock_queue_raw() {
+    let id = QUEUE_SEMA.load(Ordering::Acquire);
+    if id >= 0 {
+        unsafe {
+            sys::sceKernelSignalSema(sys::SceUid(id), 1);
+        }
+    } else {
+        QUEUE_SPIN.store(false, Ordering::Release);
+    }
+}
+
+struct QueueLock;
+
+impl QueueLock {
+    fn acquire() -> Self {
+        lock_queue_raw();
+        Self
+    }
+
+    fn get(&self) -> &mut QueueShared {
+        unsafe { &mut *QUEUE_STATE.0.get() }
+    }
+}
+
+impl Drop for QueueLock {
+    fn drop(&mut self) {
+        unlock_queue_raw();
+    }
+}
+
+fn with_queue<R>(f: impl FnOnce(&mut QueueShared) -> R) -> R {
+    let queue = QueueLock::acquire();
+    f(queue.get())
+}
+
+fn find_item_index(queue: &QueueShared, id: u32) -> Option<usize> {
+    queue.items.iter().position(|item| item.id == id)
+}
+
+fn spawn_queue_manager() -> bool {
+    let id = unsafe {
+        sys::sceKernelCreateThread(
+            b"pkgp_queue\0".as_ptr(),
+            queue_manager_entry,
+            32,
+            0x20000,
+            sys::ThreadAttributes::USER | sys::ThreadAttributes::VFPU,
+            ptr::null_mut(),
+        )
+    };
+    if id.0 < 0 {
+        return false;
+    }
+    let started = unsafe { sys::sceKernelStartThread(id, 0, ptr::null_mut()) };
+    if started < 0 {
+        unsafe {
+            sys::sceKernelDeleteThread(id);
+        }
+        return false;
+    }
+    true
+}
+
+fn start_queue_if_idle(storage: &'static str, retry_failed: bool) -> bool {
+    let should_start = with_queue(|q| {
+        q.storage_device = storage;
+        if q.running {
+            return false;
+        }
+        if retry_failed {
+            for item in q.items.iter_mut() {
+                if item.status == QueueStatus::Failed {
+                    item.status = QueueStatus::Queued;
+                    item.error = None;
+                    item.done = 0;
+                    item.total = item.size;
+                }
+            }
+        }
+        let has_work = q
+            .items
+            .iter()
+            .any(|item| matches!(item.status, QueueStatus::Queued | QueueStatus::Ready));
+        if has_work {
+            q.running = true;
+            true
+        } else {
+            false
+        }
+    });
+    if should_start && !spawn_queue_manager() {
+        with_queue(|q| q.running = false);
+        return false;
+    }
+    should_start
+}
+
+fn push_queue_item(mut item: QueueItem, storage: &'static str) -> bool {
+    let (added, should_start) = with_queue(|q| {
+        if q.items.len() >= MAX_QUEUE {
+            return (false, false);
+        }
+        q.storage_device = storage;
+        item.id = q.next_id;
+        q.next_id = q.next_id.wrapping_add(1).max(1);
+        q.items.push(item);
+        let start = if q.running {
+            false
+        } else {
+            q.running = true;
+            true
+        };
+        (true, start)
+    });
+    if should_start && !spawn_queue_manager() {
+        with_queue(|q| q.running = false);
+    }
+    added
 }
 
 fn file_extension(name: &str) -> Option<&str> {
@@ -200,13 +472,11 @@ fn scan_dir(library: &mut Library, dir: &str, depth: usize) {
             .unwrap_or(Region::Unknown);
         let name = info.title.as_deref().unwrap_or(&entry.name);
         let path = library.intern(&path);
-        let file_name = library.intern(&entry.name);
         let name = library.intern(name);
         let title_id = info.title_id.as_deref().map(|id| library.intern(id));
         let has_eboot_old = info.has_eboot_old;
         library.games.push(Game {
             path,
-            file_name,
             name,
             title_id,
             region,
@@ -321,7 +591,6 @@ fn load_library() -> Library {
                     let url = library.intern(item.url);
                     library.games.push(Game {
                         path: TextRef::EMPTY,
-                        file_name: TextRef::EMPTY,
                         name,
                         title_id: Some(title_id),
                         region,
@@ -350,6 +619,55 @@ fn load_library() -> Library {
             .then_with(|| id_a.cmp(&id_b))
     });
     library
+}
+
+fn sort_library(library: &mut Library, order: SortOrder) {
+    let arena = &library.arena;
+    library.games.sort_unstable_by(|a, b| {
+        let name_a = arena_text(arena, a.name);
+        let name_b = arena_text(arena, b.name);
+        let path_a = arena_text(arena, a.path);
+        let path_b = arena_text(arena, b.path);
+        let id_a = a.title_id.map(|id| arena_text(arena, id));
+        let id_b = b.title_id.map(|id| arena_text(arena, id));
+        let primary = match order {
+            SortOrder::NameAsc => compare_names(name_a, name_b),
+            SortOrder::NameDesc => compare_names(name_b, name_a),
+            SortOrder::SizeAsc => a.size.cmp(&b.size),
+            SortOrder::SizeDesc => b.size.cmp(&a.size),
+            SortOrder::Region => a
+                .region
+                .code()
+                .cmp(b.region.code())
+                .then_with(|| compare_names(name_a, name_b)),
+            SortOrder::TitleId => id_a.cmp(&id_b).then_with(|| compare_names(name_a, name_b)),
+        };
+        primary
+            .then_with(|| path_a.cmp(path_b))
+            .then_with(|| id_a.cmp(&id_b))
+    });
+}
+
+fn build_view(library: &Library, query: &str, region_filter: Option<Region>) -> Vec<usize> {
+    let mut view = Vec::new();
+    for (index, game) in library.games.iter().enumerate() {
+        if let Some(required) = region_filter {
+            if game.region != required {
+                continue;
+            }
+        }
+        if !query.is_empty() {
+            let name = library.text(game.name);
+            let title_id = game.title_id.map(|id| library.text(id)).unwrap_or("");
+            if !contains_ignore_ascii_case(name, query)
+                && !contains_ignore_ascii_case(title_id, query)
+            {
+                continue;
+            }
+        }
+        view.push(index);
+    }
+    view
 }
 
 fn adjust_scroll(scroll: &mut usize, selected: usize, count: usize) {
@@ -384,6 +702,21 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+fn human_size_compact(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    if bytes >= GB {
+        format!("{}.{}G", bytes / GB, (bytes % GB) * 10 / GB)
+    } else if bytes >= MB {
+        format!("{}.{}M", bytes / MB, (bytes % MB) * 10 / MB)
+    } else if bytes >= KB {
+        format!("{}.{}K", bytes / KB, (bytes % KB) * 10 / KB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
 fn draw_truncated(
     screen: &Screen,
     x: usize,
@@ -406,69 +739,124 @@ fn read_buttons() -> sys::CtrlButtons {
     pad.buttons
 }
 
-fn cancel_pressed() -> bool {
-    read_buttons().contains(sys::CtrlButtons::CIRCLE)
-}
-
 fn draw_logo(screen: &Screen, x: usize, y: usize) {
     screen.fill_rounded_rect_gradient(
         x,
         y,
-        20,
-        20,
-        6,
+        16,
+        16,
+        5,
         ui::rgb(74, 188, 255),
         ui::rgb(68, 108, 240),
     );
     let white = ui::COLOR_TEXT;
-    screen.fill_rect(x + 8, y + 4, 4, 7, white);
+    screen.fill_rect(x + 6, y + 3, 4, 6, white);
     for i in 0..4 {
-        screen.fill_rect(x + 5 + i, y + 10 + i, 2, 2, white);
-        screen.fill_rect(x + 12 - i, y + 10 + i, 2, 2, white);
+        screen.fill_rect(x + 4 + i, y + 8 + i, 2, 2, white);
+        screen.fill_rect(x + 10 - i, y + 8 + i, 2, 2, white);
     }
 }
 
-fn draw_controls(screen: &Screen, y: usize, is_nps: bool) {
-    let launch = if is_nps { "Download" } else { "Launch" };
-    let gap = 10;
-    let full = screen.button_hint_width(launch)
-        + gap
-        + screen.button_hint_width("Move")
-        + gap
-        + screen.text_width("L/R Page")
-        + gap
-        + screen.button_hint_width("Rescan")
-        + gap
-        + screen.text_width("HOME Exit");
-    let (page, home) = if full <= ui::WIDTH - 28 {
-        ("L/R Page", "HOME Exit")
+fn draw_tab(screen: &Screen, x: usize, y: usize, label: &str, active: bool) -> usize {
+    let width = screen.text_width(label);
+    if active {
+        screen.fill_rounded_rect_alpha(
+            x.saturating_sub(4),
+            y.saturating_sub(1),
+            width + 8,
+            17,
+            5,
+            ui::rgb(36, 92, 170),
+            210,
+        );
+        screen.text(x, y, label, ui::COLOR_TEXT, ui::COLOR_HEADER);
     } else {
-        ("Page", "HOME")
-    };
-    let mut x = 14;
-    x = screen.button_hint(x, y, ui::ButtonIcon::Cross, launch, ui::COLOR_TEXT) + gap;
-    x = screen.button_hint(x, y, ui::ButtonIcon::Dpad, "Move", ui::COLOR_TEXT) + gap;
-    screen.text(x, y, page, ui::COLOR_DIM, ui::COLOR_FOOTER);
-    x += screen.text_width(page) + gap;
-    x = screen.button_hint(x, y, ui::ButtonIcon::Triangle, "Rescan", ui::COLOR_TEXT) + gap;
-    screen.text(x, y, home, ui::COLOR_DIM, ui::COLOR_FOOTER);
+        screen.text(x, y, label, ui::COLOR_DIM, ui::COLOR_HEADER);
+    }
+    x + width + 12
 }
 
-fn draw_list(
-    screen: &Screen,
-    library: &Library,
-    selected: usize,
-    scroll: usize,
-    highlight_fp: i32,
-    anim_frame: u32,
-) {
-    screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
+fn queue_status_summary(queue: &[QueueItem], running: bool) -> Option<(String, u32)> {
+    if queue.is_empty() {
+        return None;
+    }
+    if running && QUEUE_CANCEL.load(Ordering::Relaxed) {
+        return Some((String::from("Cancelling..."), ui::COLOR_WARN));
+    }
+    if let Some(download) = queue
+        .iter()
+        .find(|item| item.status == QueueStatus::Downloading)
+    {
+        let pct = if download.total > 0 {
+            download.done.saturating_mul(100) / download.total
+        } else {
+            0
+        };
+        let mut text = format!("DL {}%", pct.min(100));
+        if let Some(extract) = queue
+            .iter()
+            .find(|item| item.status == QueueStatus::Extracting)
+        {
+            text.push_str(&format!(" EX {}", human_size_compact(extract.done)));
+        }
+        return Some((text, ui::COLOR_ACCENT));
+    }
+    if let Some(extract) = queue
+        .iter()
+        .find(|item| item.status == QueueStatus::Extracting)
+    {
+        return Some((
+            format!("EX {}", human_size_compact(extract.done)),
+            ui::rgb(190, 175, 255),
+        ));
+    }
+    if running {
+        return Some((String::from("Starting..."), ui::COLOR_ACCENT));
+    }
+    let done = queue
+        .iter()
+        .filter(|item| item.status == QueueStatus::Done)
+        .count();
+    let failed = queue
+        .iter()
+        .filter(|item| item.status == QueueStatus::Failed)
+        .count();
+    let pending = queue
+        .iter()
+        .filter(|item| matches!(item.status, QueueStatus::Queued | QueueStatus::Ready))
+        .count();
+    if pending > 0 {
+        Some((format!("{} pending", pending), ui::COLOR_DIM))
+    } else if failed > 0 {
+        Some((format!("{} failed", failed), ui::COLOR_WARN))
+    } else {
+        Some((format!("{} done", done), ui::COLOR_LOCAL))
+    }
+}
 
-    // Top bar with logo, title and library counts.
-    screen.fill_rect_alpha(0, 0, ui::WIDTH, HEADER_H, ui::rgb(3, 10, 24), 165);
+fn draw_header(
+    screen: &Screen,
+    page: Page,
+    library: &Library,
+    queue: &[QueueItem],
+    queue_running: bool,
+) {
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, HEADER_H, ui::rgb(3, 10, 24), 172);
     screen.fill_rect_alpha(0, HEADER_H - 1, ui::WIDTH, 1, ui::rgb(112, 178, 245), 95);
-    draw_logo(screen, 10, 2);
-    screen.text(36, 2, "pkgp", ui::COLOR_TEXT, ui::COLOR_HEADER);
+
+    draw_logo(screen, 8, 2);
+    screen.text(28, 2, "pkgp", ui::COLOR_TEXT, ui::COLOR_HEADER);
+
+    let mut tx = 74;
+    tx = draw_tab(screen, tx, 2, "Library", page == Page::Library);
+    tx = draw_tab(screen, tx, 2, "Search", page == Page::Search);
+    let queue_label = if !queue.is_empty() {
+        format!("Queue {}", queue.len())
+    } else {
+        String::from("Queue")
+    };
+    tx = draw_tab(screen, tx, 2, &queue_label, page == Page::Queue);
+    let tabs_end = tx.saturating_sub(12);
 
     let count = if library.index_error.is_some() {
         format!("{} ISO  NPS error", library.local_count)
@@ -483,31 +871,257 @@ fn draw_list(
         ui::COLOR_TEXT
     };
     let count_w = screen.text_width(&count);
-    let pill_w = count_w + 30;
-    let pill_x = ui::WIDTH.saturating_sub(12).saturating_sub(pill_w);
-    screen.fill_rounded_rect_alpha(pill_x, 2, pill_w, 20, 10, ui::rgb(4, 12, 26), 190);
-    screen.fill_circle(
-        pill_x as i32 + 11,
-        12,
-        3,
-        if library.index_error.is_some() {
-            ui::COLOR_WARN
+    let count_pill_w = count_w + 20;
+    let count_pill_x = ui::WIDTH.saturating_sub(8).saturating_sub(count_pill_w);
+    let mut draw_counts = true;
+
+    if let Some((status, status_color)) = queue_status_summary(queue, queue_running) {
+        let full_w = screen.text_width(&status) + 15;
+        let available_with_counts = count_pill_x.saturating_sub(tabs_end + 8);
+        let (status_w, status_x) = if full_w <= available_with_counts {
+            (full_w, count_pill_x.saturating_sub(6 + full_w))
         } else {
-            ui::COLOR_ACCENT
-        },
+            draw_counts = false;
+            let max_status = ui::WIDTH.saturating_sub(8 + tabs_end + 8);
+            let status_w = full_w.min(max_status);
+            (status_w, ui::WIDTH.saturating_sub(8 + status_w))
+        };
+        if status_w >= 24 {
+            screen.fill_rounded_rect_alpha(status_x, 2, status_w, 16, 8, ui::rgb(4, 12, 26), 195);
+            screen.fill_circle(status_x as i32 + 6, 10, 2, status_color);
+            draw_truncated(
+                screen,
+                status_x + 11,
+                2,
+                &status,
+                status_w.saturating_sub(14),
+                status_color,
+                ui::COLOR_HEADER,
+            );
+        }
+    }
+
+    if draw_counts {
+        screen.fill_rounded_rect_alpha(
+            count_pill_x,
+            2,
+            count_pill_w,
+            16,
+            8,
+            ui::rgb(4, 12, 26),
+            195,
+        );
+        screen.fill_circle(
+            count_pill_x as i32 + 8,
+            10,
+            2,
+            if library.index_error.is_some() {
+                ui::COLOR_WARN
+            } else {
+                ui::COLOR_ACCENT
+            },
+        );
+        screen.text(count_pill_x + 13, 2, &count, count_color, ui::COLOR_HEADER);
+    }
+}
+
+fn draw_filter_bar(
+    screen: &Screen,
+    page: Page,
+    query: &str,
+    region_filter: Option<Region>,
+    sort: SortOrder,
+    visible_len: usize,
+    queue: &[QueueItem],
+) {
+    screen.fill_rect_alpha(0, BAR_Y, ui::WIDTH, BAR_H, ui::rgb(3, 10, 24), 98);
+    let y = BAR_Y;
+    let right = match page {
+        Page::Queue => {
+            let done = queue
+                .iter()
+                .filter(|item| item.status == QueueStatus::Done)
+                .count();
+            let failed = queue
+                .iter()
+                .filter(|item| item.status == QueueStatus::Failed)
+                .count();
+            let pending = queue.len().saturating_sub(done + failed);
+            let left = format!("Queue {}   Done {}   Failed {}", queue.len(), done, failed);
+            let right = format!("{} pending", pending);
+            let right_w = screen.text_width(&right);
+            draw_truncated(
+                screen,
+                10,
+                y,
+                &left,
+                ui::WIDTH.saturating_sub(20 + right_w + 12),
+                ui::COLOR_TEXT,
+                ui::COLOR_BG,
+            );
+            screen.text(
+                ui::WIDTH.saturating_sub(10 + right_w),
+                y,
+                &right,
+                ui::COLOR_DIM,
+                ui::COLOR_BG,
+            );
+            return;
+        }
+        Page::Search => {
+            let left = format!(
+                "Region: {}   Sort: {}",
+                region_filter_label(region_filter),
+                sort.label()
+            );
+            draw_truncated(
+                screen,
+                10,
+                y,
+                &left,
+                ui::WIDTH - 20,
+                ui::COLOR_TEXT,
+                ui::COLOR_BG,
+            );
+            return;
+        }
+        Page::Library => {
+            if query.is_empty() {
+                format!("{} shown", visible_len)
+            } else {
+                format!("Search: {}  ({} shown)", query, visible_len)
+            }
+        }
+    };
+    let left = format!(
+        "Region: {}   Sort: {}",
+        region_filter_label(region_filter),
+        sort.label()
     );
-    screen.text(pill_x + 19, 2, &count, count_color, ui::COLOR_HEADER);
+    let max_right = 226usize;
+    let right_w = screen.text_width(&right);
+    let right_x = ui::WIDTH.saturating_sub(10 + right_w.min(max_right));
+    draw_truncated(
+        screen,
+        10,
+        y,
+        &left,
+        right_x.saturating_sub(18),
+        ui::COLOR_TEXT,
+        ui::COLOR_BG,
+    );
+    if right_w <= max_right {
+        screen.text(right_x, y, &right, ui::COLOR_DIM, ui::COLOR_BG);
+    } else {
+        draw_truncated(
+            screen,
+            right_x,
+            y,
+            &right,
+            max_right,
+            ui::COLOR_DIM,
+            ui::COLOR_BG,
+        );
+    }
+}
 
-    // Translucent list card.
-    screen.fill_rounded_rect_alpha(4, 24, 472, 200, 10, ui::rgb(5, 12, 26), 152);
+fn draw_footer_bg(screen: &Screen) {
+    screen.fill_rect_alpha(
+        0,
+        FOOTER_Y,
+        ui::WIDTH,
+        ui::HEIGHT - FOOTER_Y,
+        ui::rgb(3, 9, 20),
+        196,
+    );
+    screen.fill_rect_alpha(0, FOOTER_Y, ui::WIDTH, 1, ui::rgb(104, 170, 240), 95);
+}
 
-    if library.games.is_empty() {
-        if let Some(err) = &library.index_error {
+const DETAIL_Y: usize = 236;
+const CONTROLS_Y: usize = 251;
+
+fn queued_index(queue: &[QueueItem], library: &Library, game: &Game) -> Option<usize> {
+    let title_id = game.title_id.map(|id| library.text(id))?;
+    queue.iter().position(|item| item.title_id == title_id)
+}
+
+fn draw_library(
+    screen: &Screen,
+    library: &Library,
+    visible: &[usize],
+    selected: usize,
+    scroll: usize,
+    highlight_fp: i32,
+    anim_frame: u32,
+    query: &str,
+    region_filter: Option<Region>,
+    sort: SortOrder,
+    queue: &[QueueItem],
+    queue_running: bool,
+) {
+    screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
+    draw_header(screen, Page::Library, library, queue, queue_running);
+    draw_filter_bar(
+        screen,
+        Page::Library,
+        query,
+        region_filter,
+        sort,
+        visible.len(),
+        queue,
+    );
+
+    screen.fill_rounded_rect_alpha(
+        4,
+        LIST_PANEL_Y,
+        472,
+        LIST_PANEL_H,
+        8,
+        ui::rgb(5, 12, 26),
+        152,
+    );
+
+    if visible.is_empty() {
+        if !query.is_empty() {
+            screen.text(
+                24,
+                56,
+                "No matches for search",
+                ui::COLOR_WARN,
+                ui::COLOR_BG,
+            );
+            draw_truncated(
+                screen,
+                24,
+                82,
+                query,
+                ui::WIDTH - 48,
+                ui::COLOR_TEXT,
+                ui::COLOR_BG,
+            );
+            screen.text(
+                24,
+                108,
+                "Open the Search tab to edit the query",
+                ui::COLOR_DIM,
+                ui::COLOR_BG,
+            );
+        } else if let Some(region) = region_filter {
+            let text = format!("No games in region {}", region.code());
+            screen.text(24, 56, &text, ui::COLOR_WARN, ui::COLOR_BG);
+            screen.text(
+                24,
+                82,
+                "Press SELECT to change the region filter",
+                ui::COLOR_DIM,
+                ui::COLOR_BG,
+            );
+        } else if let Some(err) = &library.index_error {
             screen.text(24, 54, "NPS index error", ui::COLOR_WARN, ui::COLOR_BG);
             draw_truncated(
                 screen,
                 24,
-                84,
+                80,
                 err,
                 ui::WIDTH - 48,
                 ui::COLOR_TEXT,
@@ -515,7 +1129,7 @@ fn draw_list(
             );
             screen.text(
                 24,
-                114,
+                106,
                 "Fix PSP_GAMES.tsv in PSP/GAME/pkgp",
                 ui::COLOR_DIM,
                 ui::COLOR_BG,
@@ -530,31 +1144,29 @@ fn draw_list(
             );
             screen.text(
                 24,
-                84,
+                80,
                 "ISO folder: ms0:/ISO or ef0:/ISO",
                 ui::COLOR_DIM,
                 ui::COLOR_BG,
             );
             screen.text(
                 24,
-                112,
+                106,
                 "Index: ms0:/PSP/GAME/pkgp/PSP_GAMES.tsv",
                 ui::COLOR_DIM,
                 ui::COLOR_BG,
             );
         }
     } else {
-        let end = (scroll + VISIBLE_ROWS).min(library.games.len());
-
-        // Static row shading behind the animated selection bar.
-        for row in 0..(end - scroll) {
+        let end = (scroll + VISIBLE_ROWS).min(visible.len());
+        for pos in scroll..end {
+            let row = pos - scroll;
             if row % 2 == 1 {
                 let y = LIST_Y + row * LINE_H;
-                screen.fill_rect_alpha(10, y - 1, 450, 19, ui::rgb(255, 255, 255), 6);
+                screen.fill_rect_alpha(10, y - 1, 450, 13, ui::rgb(255, 255, 255), 6);
             }
         }
 
-        // Sliding XMB-style selection bar.
         let max_row_fp = (VISIBLE_ROWS.saturating_sub(1) as i32) * 16;
         let row_fp = highlight_fp.clamp(0, max_row_fp);
         let card_y = (LIST_Y as i32 - 1 + row_fp * LINE_H as i32 / 16) as usize;
@@ -562,26 +1174,27 @@ fn draw_list(
             8,
             card_y,
             456,
-            19,
-            6,
+            14,
+            4,
             ui::rgb(55, 136, 236),
             ui::rgb(28, 82, 176),
         );
         let sheen = 18 + ((anim_frame as usize * 2) % 420);
-        screen.fill_rect_alpha(sheen, card_y + 2, 34, 15, ui::rgb(255, 255, 255), 14);
+        screen.fill_rect_alpha(sheen, card_y + 1, 30, 12, ui::rgb(255, 255, 255), 15);
         screen.fill_rounded_rect(
             11,
-            card_y + 3,
-            3,
-            15,
+            card_y + 2,
+            2,
+            10,
             1,
-            ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(200, 246, 255), anim_frame),
+            ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 246, 255), anim_frame),
         );
 
-        for (row, index) in (scroll..end).enumerate() {
+        for (row, &index) in visible[scroll..end].iter().enumerate() {
+            let pos = scroll + row;
             let game = &library.games[index];
             let y = LIST_Y + row * LINE_H;
-            let is_selected = index == selected;
+            let is_selected = pos == selected;
             let row_bg = ui::COLOR_PANEL;
             let title_fg = if is_selected {
                 ui::COLOR_SELECTED_TEXT
@@ -595,33 +1208,41 @@ fn draw_list(
             };
             let is_local = matches!(game.source, Source::Local);
             let (badge_bg, badge_fg) = if is_selected {
-                (ui::rgb(255, 255, 255), ui::COLOR_SELECTED_TEXT)
+                (ui::rgb(255, 255, 255), ui::rgb(18, 54, 120))
             } else if is_local {
                 (ui::rgb(18, 72, 74), ui::COLOR_LOCAL)
             } else {
                 (ui::rgb(24, 48, 100), ui::COLOR_NPS)
             };
             if is_selected {
-                screen.fill_rounded_rect_alpha(18, y + 1, 30, 16, 5, badge_bg, 46);
+                screen.fill_rounded_rect_alpha(15, y, 24, 12, 3, badge_bg, 200);
             } else {
-                screen.fill_rounded_rect(18, y + 1, 30, 16, 5, badge_bg);
+                screen.fill_rounded_rect(15, y, 24, 12, 3, badge_bg);
             }
             let code = game.region.code();
             let code_w = screen.text_width(code);
             screen.text(
-                18 + 30usize.saturating_sub(code_w) / 2,
+                15 + 24usize.saturating_sub(code_w) / 2,
                 y,
                 code,
                 badge_fg,
                 row_bg,
             );
 
-            let title_x = 54;
+            if queued_index(queue, library, game).is_some() {
+                screen.fill_circle(
+                    43,
+                    y as i32 + 6,
+                    2,
+                    ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 248, 255), anim_frame),
+                );
+            }
+
+            let title_x = 48;
             let size = human_size(game.size);
-            let size_x = ui::WIDTH
-                .saturating_sub(20)
-                .saturating_sub(screen.text_width(&size));
-            let title_width = size_x.saturating_sub(8).saturating_sub(title_x);
+            let size_w = screen.text_width(&size);
+            let size_x = ui::WIDTH.saturating_sub(16 + size_w);
+            let title_width = size_x.saturating_sub(6 + title_x);
             draw_truncated(
                 screen,
                 title_x,
@@ -634,11 +1255,10 @@ fn draw_list(
             screen.text(size_x, y, &size, dim_fg, row_bg);
         }
 
-        let total = library.games.len();
-        if total > VISIBLE_ROWS {
+        if visible.len() > VISIBLE_ROWS {
             let track_x = 469;
-            let track_y = 28;
-            let track_h = 192;
+            let track_y = 37;
+            let track_h = 193;
             screen.fill_rounded_rect_alpha(
                 track_x,
                 track_y,
@@ -646,267 +1266,643 @@ fn draw_list(
                 track_h,
                 1,
                 ui::rgb(255, 255, 255),
-                24,
+                22,
             );
-            let thumb_h = ((track_h * VISIBLE_ROWS) / total).max(18).min(track_h);
-            let max_scroll = total - VISIBLE_ROWS;
-            let thumb_y = track_y
-                + if max_scroll > 0 {
-                    (track_h - thumb_h) * scroll / max_scroll
-                } else {
-                    0
-                };
+            let thumb_h = ((track_h * VISIBLE_ROWS) / visible.len())
+                .max(14)
+                .min(track_h);
+            let max_scroll = visible.len() - VISIBLE_ROWS;
+            let thumb_y = track_y + (track_h - thumb_h) * scroll / max_scroll;
             screen.fill_rounded_rect(track_x, thumb_y, 3, thumb_h, 1, ui::COLOR_ACCENT);
         }
     }
 
-    // Bottom details and button legend.
-    screen.fill_rect_alpha(
-        0,
-        FOOTER_Y,
-        ui::WIDTH,
-        ui::HEIGHT - FOOTER_Y,
-        ui::rgb(3, 9, 20),
-        190,
-    );
-    screen.fill_rect_alpha(0, FOOTER_Y, ui::WIDTH, 1, ui::rgb(104, 170, 240), 95);
-
-    if let Some(game) = library.games.get(selected) {
-        let mut x = 14;
+    draw_footer_bg(screen);
+    if let Some(&index) = visible.get(selected) {
+        let game = &library.games[index];
+        let mut x = 10;
         if let Some(title_id) = game.title_id {
             let id_text = library.text(title_id);
-            screen.text(x, 227, id_text, ui::COLOR_ACCENT, ui::COLOR_FOOTER);
-            x += screen.text_width(id_text) + 10;
+            screen.text(x, DETAIL_Y, id_text, ui::COLOR_ACCENT, ui::COLOR_FOOTER);
+            x += screen.text_width(id_text) + 7;
         }
         let (detail, detail_color) = match game.source {
-            Source::Local => (library.text(game.file_name), ui::COLOR_DIM),
-            Source::Nps { .. } => ("NPS download - not installed", ui::COLOR_NPS),
+            Source::Local => (library.text(game.path), ui::COLOR_DIM),
+            Source::Nps { url } => (library.text(url), ui::COLOR_NPS),
         };
         draw_truncated(
             screen,
             x,
-            227,
+            DETAIL_Y,
             detail,
-            ui::WIDTH.saturating_sub(14).saturating_sub(x),
+            ui::WIDTH.saturating_sub(10 + x),
             detail_color,
             ui::COLOR_FOOTER,
         );
-        draw_controls(screen, 245, matches!(game.source, Source::Nps { .. }));
+
+        let is_local = matches!(game.source, Source::Local);
+        let is_queued = queued_index(queue, library, game).is_some();
+        let (action_label, action_color) = if is_local {
+            ("Launch", ui::COLOR_TEXT)
+        } else if is_queued {
+            ("Unqueue", ui::COLOR_ACCENT)
+        } else {
+            ("Queue", ui::COLOR_TEXT)
+        };
+        let gap = 8;
+        let mut cx = 10;
+        cx = screen.button_hint(
+            cx,
+            CONTROLS_Y,
+            ui::ButtonIcon::Cross,
+            action_label,
+            action_color,
+        ) + gap;
+        cx = screen.button_hint(
+            cx,
+            CONTROLS_Y,
+            ui::ButtonIcon::Square,
+            "Sort",
+            ui::COLOR_TEXT,
+        ) + gap;
+        screen.text(
+            cx,
+            CONTROLS_Y,
+            "SEL Region",
+            ui::COLOR_TEXT,
+            ui::COLOR_FOOTER,
+        );
+        cx += screen.text_width("SEL Region") + gap;
+        cx = screen.button_hint(
+            cx,
+            CONTROLS_Y,
+            ui::ButtonIcon::Triangle,
+            "Rescan",
+            ui::COLOR_TEXT,
+        ) + gap;
+        screen.text(cx, CONTROLS_Y, "L/R Tabs", ui::COLOR_DIM, ui::COLOR_FOOTER);
     } else {
-        screen.text(14, 227, "No game selected", ui::COLOR_DIM, ui::COLOR_FOOTER);
-        draw_controls(screen, 245, false);
+        screen.text(
+            10,
+            DETAIL_Y,
+            "No game selected",
+            ui::COLOR_DIM,
+            ui::COLOR_FOOTER,
+        );
+        let mut cx = 10;
+        cx = screen.button_hint(
+            cx,
+            CONTROLS_Y,
+            ui::ButtonIcon::Triangle,
+            "Rescan",
+            ui::COLOR_TEXT,
+        ) + 8;
+        screen.text(cx, CONTROLS_Y, "L/R Tabs", ui::COLOR_DIM, ui::COLOR_FOOTER);
+    }
+}
+
+const KEY_COLS: usize = 8;
+const KEY_ROWS: usize = 5;
+const SEARCH_KEYS: [[&str; KEY_COLS]; KEY_ROWS] = [
+    ["A", "B", "C", "D", "E", "F", "G", "H"],
+    ["I", "J", "K", "L", "M", "N", "O", "P"],
+    ["Q", "R", "S", "T", "U", "V", "W", "X"],
+    ["Y", "Z", "0", "1", "2", "3", "4", "5"],
+    ["6", "7", "8", "9", "-", ".", "SPACE", "DONE"],
+];
+const KEY_X: usize = 16;
+const KEY_Y: usize = 43;
+const KEY_W: usize = 56;
+const KEY_H: usize = 16;
+
+fn draw_search(
+    screen: &Screen,
+    library: &Library,
+    visible: &[usize],
+    query: &str,
+    search_cursor: usize,
+    anim_frame: u32,
+    queue: &[QueueItem],
+    queue_running: bool,
+) {
+    screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
+    draw_header(screen, Page::Search, library, queue, queue_running);
+
+    screen.fill_rounded_rect_alpha(10, 21, 460, 18, 6, ui::rgb(4, 12, 26), 188);
+    screen.fill_rounded_rect(13, 25, 2, 10, 1, ui::COLOR_ACCENT);
+    let mut x = 20;
+    screen.text(x, 22, "Search:", ui::COLOR_ACCENT, ui::COLOR_BG);
+    x += screen.text_width("Search:") + 5;
+    let matches = if visible.len() == 1 {
+        String::from("1 match")
+    } else {
+        format!("{} matches", visible.len())
+    };
+    let matches_w = screen.text_width(&matches);
+    let matches_x = ui::WIDTH.saturating_sub(18 + matches_w);
+    screen.text(matches_x, 22, &matches, ui::COLOR_DIM, ui::COLOR_BG);
+    let max_query = matches_x.saturating_sub(8 + x);
+    if query.is_empty() {
+        draw_truncated(
+            screen,
+            x,
+            22,
+            "type to search games...",
+            max_query,
+            ui::COLOR_DIM,
+            ui::COLOR_BG,
+        );
+    } else {
+        let query_w = screen.text_width(query);
+        if query_w <= max_query.saturating_sub(8) {
+            screen.text(x, 22, query, ui::COLOR_TEXT, ui::COLOR_BG);
+            screen.text(
+                x + query_w + 2,
+                22,
+                "_",
+                ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(220, 246, 255), anim_frame),
+                ui::COLOR_BG,
+            );
+        } else {
+            draw_truncated(
+                screen,
+                x,
+                22,
+                query,
+                max_query,
+                ui::COLOR_TEXT,
+                ui::COLOR_BG,
+            );
+        }
+    }
+
+    screen.fill_rounded_rect_alpha(10, 42, 460, 82, 8, ui::rgb(5, 12, 26), 142);
+    let cursor_col = search_cursor % KEY_COLS;
+    let cursor_row = (search_cursor / KEY_COLS).min(KEY_ROWS - 1);
+    for row in 0..KEY_ROWS {
+        for col in 0..KEY_COLS {
+            let key = SEARCH_KEYS[row][col];
+            let kx = KEY_X + col * KEY_W;
+            let ky = KEY_Y + row * KEY_H;
+            let is_cursor = row == cursor_row && col == cursor_col;
+            if is_cursor {
+                screen.fill_rounded_rect_gradient(
+                    kx + 2,
+                    ky + 1,
+                    KEY_W - 4,
+                    14,
+                    4,
+                    ui::rgb(55, 136, 236),
+                    ui::rgb(28, 82, 176),
+                );
+            }
+            let fg = if is_cursor {
+                ui::COLOR_SELECTED_TEXT
+            } else if key == "DONE" {
+                ui::COLOR_LOCAL
+            } else if key == "SPACE" {
+                ui::COLOR_DIM
+            } else {
+                ui::COLOR_TEXT
+            };
+            let w = screen.text_width(key);
+            screen.text(
+                kx + KEY_W.saturating_sub(w) / 2,
+                ky + 1,
+                key,
+                fg,
+                ui::COLOR_BG,
+            );
+        }
+    }
+
+    screen.fill_rounded_rect_alpha(10, 126, 460, 104, 8, ui::rgb(5, 12, 26), 150);
+    if visible.is_empty() {
+        let message = if query.is_empty() {
+            "Library is empty"
+        } else {
+            "No matching games"
+        };
+        screen.text(20, 132, message, ui::COLOR_DIM, ui::COLOR_BG);
+    } else {
+        for (row, &index) in visible.iter().take(7).enumerate() {
+            let game = &library.games[index];
+            let y = 130 + row * LINE_H;
+            screen.text(20, y, game.region.code(), ui::COLOR_NPS, ui::COLOR_BG);
+            let size = human_size(game.size);
+            let size_w = screen.text_width(&size);
+            let size_x = ui::WIDTH.saturating_sub(20 + size_w);
+            draw_truncated(
+                screen,
+                44,
+                y,
+                library.text(game.name),
+                size_x.saturating_sub(50),
+                ui::COLOR_TEXT,
+                ui::COLOR_BG,
+            );
+            screen.text(size_x, y, &size, ui::COLOR_DIM, ui::COLOR_BG);
+        }
+    }
+
+    draw_footer_bg(screen);
+    screen.text(
+        10,
+        DETAIL_Y,
+        "Live filter by game name or title ID",
+        ui::COLOR_DIM,
+        ui::COLOR_FOOTER,
+    );
+    let gap = 8;
+    let mut cx = 10;
+    cx = screen.button_hint(
+        cx,
+        CONTROLS_Y,
+        ui::ButtonIcon::Cross,
+        "Type",
+        ui::COLOR_TEXT,
+    ) + gap;
+    cx = screen.button_hint(
+        cx,
+        CONTROLS_Y,
+        ui::ButtonIcon::Square,
+        "Del",
+        ui::COLOR_TEXT,
+    ) + gap;
+    cx = screen.button_hint(
+        cx,
+        CONTROLS_Y,
+        ui::ButtonIcon::Triangle,
+        "Clear",
+        ui::COLOR_TEXT,
+    ) + gap;
+    cx = screen.button_hint(
+        cx,
+        CONTROLS_Y,
+        ui::ButtonIcon::Circle,
+        "Library",
+        ui::COLOR_TEXT,
+    ) + gap;
+    screen.text(cx, CONTROLS_Y, "L/R Tabs", ui::COLOR_DIM, ui::COLOR_FOOTER);
+}
+
+fn queue_badge_colors(status: QueueStatus) -> (u32, u32) {
+    match status {
+        QueueStatus::Queued => (ui::rgb(24, 48, 100), ui::COLOR_NPS),
+        QueueStatus::Downloading => (ui::rgb(22, 64, 120), ui::COLOR_ACCENT),
+        QueueStatus::Ready => (ui::rgb(18, 72, 74), ui::COLOR_LOCAL),
+        QueueStatus::Extracting => (ui::rgb(58, 40, 108), ui::rgb(190, 175, 255)),
+        QueueStatus::Done => (ui::rgb(18, 72, 74), ui::COLOR_LOCAL),
+        QueueStatus::Failed => (ui::rgb(80, 26, 32), ui::rgb(255, 150, 150)),
+    }
+}
+
+fn draw_queue(
+    screen: &Screen,
+    library: &Library,
+    queue: &[QueueItem],
+    selected: usize,
+    scroll: usize,
+    anim_frame: u32,
+    queue_running: bool,
+) {
+    screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
+    draw_header(screen, Page::Queue, library, queue, queue_running);
+    draw_filter_bar(screen, Page::Queue, "", None, SortOrder::NameAsc, 0, queue);
+    screen.fill_rounded_rect_alpha(
+        4,
+        LIST_PANEL_Y,
+        472,
+        LIST_PANEL_H,
+        8,
+        ui::rgb(5, 12, 26),
+        152,
+    );
+
+    if queue.is_empty() {
+        screen.text(
+            24,
+            58,
+            "Download queue is empty",
+            ui::COLOR_WARN,
+            ui::COLOR_BG,
+        );
+        screen.text(
+            24,
+            84,
+            "Press X on NPS games in Library to add them",
+            ui::COLOR_DIM,
+            ui::COLOR_BG,
+        );
+        screen.text(
+            24,
+            108,
+            "Downloads start automatically in the background",
+            ui::COLOR_DIM,
+            ui::COLOR_BG,
+        );
+    } else {
+        let end = (scroll + VISIBLE_ROWS).min(queue.len());
+        for pos in scroll..end {
+            let row = pos - scroll;
+            if row % 2 == 1 {
+                let y = LIST_Y + row * LINE_H;
+                screen.fill_rect_alpha(10, y - 1, 450, 13, ui::rgb(255, 255, 255), 6);
+            }
+        }
+        if selected < queue.len() {
+            let row = selected.saturating_sub(scroll);
+            if row < VISIBLE_ROWS {
+                let card_y = LIST_Y + row * LINE_H - 1;
+                screen.fill_rounded_rect_gradient(
+                    8,
+                    card_y,
+                    456,
+                    14,
+                    4,
+                    ui::rgb(55, 136, 236),
+                    ui::rgb(28, 82, 176),
+                );
+                let sheen = 18 + ((anim_frame as usize * 2) % 420);
+                screen.fill_rect_alpha(sheen, card_y + 1, 30, 12, ui::rgb(255, 255, 255), 15);
+                screen.fill_rounded_rect(
+                    11,
+                    card_y + 2,
+                    2,
+                    10,
+                    1,
+                    ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 246, 255), anim_frame),
+                );
+            }
+        }
+
+        for (row, item) in queue[scroll..end].iter().enumerate() {
+            let pos = scroll + row;
+            let y = LIST_Y + row * LINE_H;
+            let is_selected = pos == selected;
+            let row_bg = ui::COLOR_PANEL;
+            let title_fg = if is_selected {
+                ui::COLOR_SELECTED_TEXT
+            } else {
+                ui::COLOR_TEXT
+            };
+            let (badge_bg, badge_fg) = queue_badge_colors(item.status);
+            const QUEUE_BADGE_W: usize = 72;
+            if is_selected {
+                screen.fill_rounded_rect_alpha(
+                    14,
+                    y,
+                    QUEUE_BADGE_W,
+                    12,
+                    3,
+                    ui::rgb(255, 255, 255),
+                    195,
+                );
+                let label = item.status_label();
+                let lw = screen.text_width(label);
+                screen.text(
+                    14 + QUEUE_BADGE_W.saturating_sub(lw) / 2,
+                    y,
+                    label,
+                    ui::rgb(18, 54, 120),
+                    row_bg,
+                );
+            } else {
+                screen.fill_rounded_rect(14, y, QUEUE_BADGE_W, 12, 3, badge_bg);
+                let label = item.status_label();
+                let lw = screen.text_width(label);
+                screen.text(
+                    14 + QUEUE_BADGE_W.saturating_sub(lw) / 2,
+                    y,
+                    label,
+                    badge_fg,
+                    row_bg,
+                );
+            }
+
+            let (right, right_color) = match item.status {
+                QueueStatus::Downloading => {
+                    if item.total > 0 {
+                        let pct = item.done.saturating_mul(100) / item.total;
+                        (format!("{}%", pct.min(100)), ui::COLOR_ACCENT)
+                    } else {
+                        (human_size(item.size), ui::COLOR_ACCENT)
+                    }
+                }
+                QueueStatus::Extracting => {
+                    if item.done > 0 {
+                        (human_size(item.done), ui::rgb(190, 175, 255))
+                    } else {
+                        (String::from("working"), ui::rgb(190, 175, 255))
+                    }
+                }
+                QueueStatus::Done => (String::from("100%"), ui::COLOR_LOCAL),
+                QueueStatus::Failed => (String::from("error"), ui::rgb(255, 150, 150)),
+                QueueStatus::Queued | QueueStatus::Ready => (human_size(item.size), ui::COLOR_DIM),
+            };
+            let right_w = screen.text_width(&right);
+            let right_x = ui::WIDTH.saturating_sub(16 + right_w);
+            let title_x = 92;
+            draw_truncated(
+                screen,
+                title_x,
+                y,
+                &item.name,
+                right_x.saturating_sub(6 + title_x),
+                title_fg,
+                row_bg,
+            );
+            let rc = if is_selected {
+                ui::COLOR_SELECTED_TEXT
+            } else {
+                right_color
+            };
+            screen.text(right_x, y, &right, rc, row_bg);
+        }
+
+        if queue.len() > VISIBLE_ROWS {
+            let track_x = 469;
+            let track_y = 37;
+            let track_h = 193;
+            screen.fill_rounded_rect_alpha(
+                track_x,
+                track_y,
+                3,
+                track_h,
+                1,
+                ui::rgb(255, 255, 255),
+                22,
+            );
+            let thumb_h = ((track_h * VISIBLE_ROWS) / queue.len())
+                .max(14)
+                .min(track_h);
+            let max_scroll = queue.len() - VISIBLE_ROWS;
+            let thumb_y = track_y + (track_h - thumb_h) * scroll / max_scroll;
+            screen.fill_rounded_rect(track_x, thumb_y, 3, thumb_h, 1, ui::COLOR_ACCENT);
+        }
+    }
+
+    draw_footer_bg(screen);
+    if let Some(item) = queue.get(selected) {
+        let mut x = 10;
+        screen.text(
+            x,
+            DETAIL_Y,
+            &item.title_id,
+            ui::COLOR_ACCENT,
+            ui::COLOR_FOOTER,
+        );
+        x += screen.text_width(&item.title_id) + 7;
+        if let Some(err) = &item.error {
+            draw_truncated(
+                screen,
+                x,
+                DETAIL_Y,
+                err,
+                ui::WIDTH.saturating_sub(10 + x),
+                ui::rgb(255, 150, 150),
+                ui::COLOR_FOOTER,
+            );
+        } else {
+            draw_truncated(
+                screen,
+                x,
+                DETAIL_Y,
+                &item.name,
+                ui::WIDTH.saturating_sub(10 + x),
+                ui::COLOR_DIM,
+                ui::COLOR_FOOTER,
+            );
+        }
+        let done_selected = item.status == QueueStatus::Done;
+        let gap = 8;
+        let mut cx = 10;
+        let action = if done_selected {
+            "Launch"
+        } else if queue_running {
+            "Running"
+        } else {
+            "Start"
+        };
+        cx = screen.button_hint(
+            cx,
+            CONTROLS_Y,
+            ui::ButtonIcon::Cross,
+            action,
+            ui::COLOR_TEXT,
+        ) + gap;
+        cx = screen.button_hint(
+            cx,
+            CONTROLS_Y,
+            ui::ButtonIcon::Square,
+            "Remove",
+            ui::COLOR_TEXT,
+        ) + gap;
+        cx = screen.button_hint(
+            cx,
+            CONTROLS_Y,
+            ui::ButtonIcon::Triangle,
+            "Clear",
+            ui::COLOR_TEXT,
+        ) + gap;
+        let circle_label = if queue_running { "Cancel" } else { "Library" };
+        cx = screen.button_hint(
+            cx,
+            CONTROLS_Y,
+            ui::ButtonIcon::Circle,
+            circle_label,
+            ui::COLOR_TEXT,
+        ) + gap;
+        screen.text(cx, CONTROLS_Y, "L/R Tabs", ui::COLOR_DIM, ui::COLOR_FOOTER);
+    } else {
+        screen.text(
+            10,
+            DETAIL_Y,
+            "Queue is empty",
+            ui::COLOR_DIM,
+            ui::COLOR_FOOTER,
+        );
+        let gap = 8;
+        let mut cx = 10;
+        cx = screen.button_hint(
+            cx,
+            CONTROLS_Y,
+            ui::ButtonIcon::Circle,
+            "Library",
+            ui::COLOR_TEXT,
+        ) + gap;
+        screen.text(cx, CONTROLS_Y, "L/R Tabs", ui::COLOR_DIM, ui::COLOR_FOOTER);
     }
 }
 
 fn draw_launching_common(screen: &Screen, name: &str, path: &str) {
     screen.draw_background(0, 0);
-    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 6, 14), 50);
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 6, 14), 55);
 
-    let px = 50;
-    let py = 74;
-    let pw = 380;
-    screen.fill_rounded_rect_alpha(px, py, pw, 124, 14, ui::rgb(6, 15, 32), 210);
-    screen.fill_rounded_rect(px + 20, py + 18, 4, 24, 2, ui::COLOR_ACCENT);
+    let px = 70;
+    let py = 82;
+    let pw = 340;
+    screen.fill_rounded_rect_alpha(px, py, pw, 106, 11, ui::rgb(6, 15, 32), 210);
+    screen.fill_rounded_rect(px + 16, py + 14, 3, 18, 1, ui::COLOR_ACCENT);
     screen.text(
-        px + 32,
-        py + 18,
+        px + 26,
+        py + 14,
         "Launching...",
         ui::COLOR_ACCENT,
         ui::COLOR_BG,
     );
     draw_truncated(
         screen,
-        px + 20,
-        py + 52,
+        px + 16,
+        py + 42,
         name,
-        pw - 40,
+        pw - 32,
         ui::COLOR_TEXT,
         ui::COLOR_BG,
     );
     draw_truncated(
         screen,
-        px + 20,
-        py + 78,
+        px + 16,
+        py + 64,
         path,
-        pw - 40,
+        pw - 32,
         ui::COLOR_DIM,
         ui::COLOR_BG,
     );
     screen.fill_rounded_rect_gradient(
-        px + 20,
-        py + 108,
-        pw - 40,
-        3,
-        1,
+        px + 16,
+        py + 90,
+        pw - 32,
+        4,
+        2,
         ui::rgb(70, 170, 255),
         ui::rgb(124, 232, 214),
     );
-}
-
-fn draw_launching(screen: &Screen, library: &Library, game: &Game) {
-    draw_launching_common(screen, library.text(game.name), library.text(game.path));
 }
 
 fn draw_launching_local(screen: &Screen, name: &str, path: &str) {
     draw_launching_common(screen, name, path);
 }
 
-fn draw_progress(
-    screen: &Screen,
-    name: &str,
-    phase: &str,
-    done: u64,
-    total: u64,
-    extra: &str,
-    hint: &str,
-) {
-    screen.draw_background(0, 0);
-    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 6, 14), 72);
-
-    let px = 40;
-    let py = 38;
-    let pw = 400;
-    screen.fill_rounded_rect_alpha(px, py, pw, 176, 14, ui::rgb(7, 16, 34), 210);
-    screen.fill_rounded_rect(px + 20, py + 16, 4, 24, 2, ui::COLOR_ACCENT);
-    screen.text(px + 32, py + 16, phase, ui::COLOR_ACCENT, ui::COLOR_BG);
-    draw_truncated(
-        screen,
-        px + 20,
-        py + 46,
-        name,
-        pw - 40,
-        ui::COLOR_TEXT,
-        ui::COLOR_BG,
-    );
-
-    let bar_x = px + 20;
-    let bar_y = py + 122;
-    let bar_w = pw - 40;
-    let bar_h = 14;
-    if let Some(pct) = download::percent(done, total) {
-        let sizes = format!("{} / {}", human_size(done), human_size(total));
-        screen.text(bar_x, py + 90, &sizes, ui::COLOR_TEXT, ui::COLOR_BG);
-        let pct_text = format!("{pct}%");
-        let pct_x = ui::WIDTH
-            .saturating_sub(px + 20)
-            .saturating_sub(screen.text_width(&pct_text));
-        screen.text(pct_x, py + 90, &pct_text, ui::COLOR_ACCENT, ui::COLOR_BG);
-        screen.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 7, ui::rgb(20, 38, 68));
-        if pct > 0 {
-            let fill = ((bar_w * pct as usize) / 100).max(bar_h);
-            screen.fill_rounded_rect_gradient(
-                bar_x,
-                bar_y,
-                fill.min(bar_w),
-                bar_h,
-                7,
-                ui::rgb(70, 170, 255),
-                ui::rgb(124, 232, 214),
-            );
-        }
-    } else if done > 0 {
-        let written = format!("{} written", human_size(done));
-        screen.text(bar_x, py + 90, &written, ui::COLOR_TEXT, ui::COLOR_BG);
-        screen.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 7, ui::rgb(20, 38, 68));
-        let segment = 96.min(bar_w);
-        let travel = bar_w - segment;
-        let pos = if travel > 0 {
-            ((done / 32_768) as usize * 13) % (travel + 1)
-        } else {
-            0
-        };
-        screen.fill_rounded_rect_gradient(
-            bar_x + pos,
-            bar_y,
-            segment,
-            bar_h,
-            7,
-            ui::rgb(70, 170, 255),
-            ui::rgb(124, 232, 214),
-        );
-    } else if !extra.is_empty() {
-        draw_truncated(
-            screen,
-            bar_x,
-            py + 90,
-            extra,
-            bar_w,
-            ui::COLOR_TEXT,
-            ui::COLOR_BG,
-        );
-    }
-
-    if !hint.is_empty() {
-        let label = hint.strip_prefix("Circle ").unwrap_or(hint);
-        let width = screen.button_hint_width(label);
-        let hx = (ui::WIDTH - width) / 2;
-        screen.button_hint(hx, 230, ui::ButtonIcon::Circle, label, ui::COLOR_TEXT);
-    }
-}
-
-fn draw_problem(screen: &Screen, heading: &str, message: &str, detail: &str) {
-    screen.draw_background(0, 0);
-    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(26, 4, 12), 145);
-    let px = 40;
-    let py = 42;
-    let pw = 400;
-    screen.fill_rounded_rect_alpha(px, py, pw, 176, 14, ui::rgb(34, 9, 18), 220);
-    screen.fill_rounded_rect(px + 20, py + 18, 4, 24, 2, ui::COLOR_WARN);
-    screen.text(
-        px + 34,
-        py + 18,
-        heading,
-        ui::COLOR_WARN,
-        ui::COLOR_ERROR_BG,
-    );
-    draw_truncated(
-        screen,
-        px + 20,
-        py + 56,
-        message,
-        pw - 40,
-        ui::COLOR_TEXT,
-        ui::COLOR_ERROR_BG,
-    );
-    draw_truncated(
-        screen,
-        px + 20,
-        py + 84,
-        detail,
-        pw - 40,
-        ui::COLOR_DIM,
-        ui::COLOR_ERROR_BG,
-    );
-    let prompt = "Press X or Circle to return to the list.";
-    let w = screen.text_width(prompt);
-    screen.text(
-        (ui::WIDTH.saturating_sub(w)) / 2,
-        236,
-        prompt,
-        ui::COLOR_DIM,
-        ui::COLOR_BG,
-    );
-}
-
 fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i32) {
     screen.draw_background(0, 0);
     screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(26, 4, 12), 145);
-    let px = 40;
-    let py = 32;
-    let pw = 400;
-    screen.fill_rounded_rect_alpha(px, py, pw, 200, 14, ui::rgb(34, 9, 18), 220);
-    screen.fill_rounded_rect(px + 20, py + 16, 4, 24, 2, ui::COLOR_WARN);
+    let px = 54;
+    let py = 38;
+    let pw = 372;
+    screen.fill_rounded_rect_alpha(px, py, pw, 188, 11, ui::rgb(34, 9, 18), 220);
+    screen.fill_rounded_rect(px + 16, py + 14, 3, 18, 1, ui::COLOR_WARN);
     screen.text(
-        px + 34,
-        py + 16,
+        px + 26,
+        py + 14,
         "Launch failed",
         ui::COLOR_WARN,
         ui::COLOR_ERROR_BG,
     );
     let message = format!("Error code 0x{:08X}", code as u32);
     screen.text(
-        px + 20,
-        py + 48,
+        px + 16,
+        py + 44,
         &message,
         ui::COLOR_TEXT,
         ui::COLOR_ERROR_BG,
@@ -914,26 +1910,26 @@ fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i
     if let Some(game) = game {
         draw_truncated(
             screen,
-            px + 20,
-            py + 76,
+            px + 16,
+            py + 68,
             library.text(game.name),
-            pw - 40,
+            pw - 32,
             ui::COLOR_TEXT,
             ui::COLOR_ERROR_BG,
         );
         draw_truncated(
             screen,
-            px + 20,
-            py + 102,
+            px + 16,
+            py + 91,
             library.text(game.path),
-            pw - 40,
+            pw - 32,
             ui::COLOR_DIM,
             ui::COLOR_ERROR_BG,
         );
     }
     screen.text(
-        px + 20,
-        py + 132,
+        px + 16,
+        py + 116,
         "ARK-4 required (SystemCtrlForUser)",
         ui::COLOR_DIM,
         ui::COLOR_ERROR_BG,
@@ -941,257 +1937,387 @@ fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i
     let label = "Back";
     let width = screen.button_hint_width(label);
     let hx = (ui::WIDTH - width) / 2;
-    screen.button_hint(hx, py + 166, ui::ButtonIcon::Cross, label, ui::COLOR_TEXT);
+    screen.button_hint(hx, py + 152, ui::ButtonIcon::Cross, label, ui::COLOR_TEXT);
 }
 
-/// Writes PSAR ISO blocks to the temporary output file while updating the
-/// extraction progress screen.
-struct ExtractSink<'a> {
-    file: File,
-    screen: &'a Screen,
-    name: &'a str,
-    written: u64,
-    last_draw: i64,
-    canceled: bool,
-}
-
-impl psar::Sink for ExtractSink<'_> {
-    fn write(&mut self, data: &[u8]) -> Result<(), psar::Error> {
-        if !self.file.write_all(data) {
-            return Err(psar::Error::Output);
+fn apply_extraction_outcome(queue: &mut [QueueItem], index: usize, outcome: Outcome) {
+    match outcome {
+        Outcome::Done => {
+            queue[index].status = QueueStatus::Done;
+            queue[index].done = queue[index].size;
+            queue[index].total = queue[index].size;
+            queue[index].error = None;
         }
-        self.written += data.len() as u64;
-        let now = now_us();
-        if now.saturating_sub(self.last_draw) >= 100_000 {
-            if cancel_pressed() {
-                self.canceled = true;
-                return Err(psar::Error::Output);
+        Outcome::Canceled => {
+            queue[index].status = QueueStatus::Queued;
+            queue[index].done = 0;
+            queue[index].total = 0;
+            queue[index].error = None;
+        }
+        Outcome::Failed(failure) => {
+            queue[index].status = QueueStatus::Failed;
+            queue[index].done = 0;
+            queue[index].total = 0;
+            queue[index].error = Some(format!("{failure}"));
+        }
+    }
+}
+
+fn apply_extraction_by_id(queue: &mut QueueShared, id: u32, outcome: Outcome) {
+    let Some(index) = find_item_index(queue, id) else {
+        return;
+    };
+    let was_done = queue.items[index].status == QueueStatus::Done;
+    apply_extraction_outcome(&mut queue.items, index, outcome);
+    if queue.items[index].status == QueueStatus::Done && !was_done {
+        queue.done_generation = queue.done_generation.wrapping_add(1);
+    }
+}
+
+fn fail_pending_queue(message: &str) {
+    with_queue(|q| {
+        for item in q.items.iter_mut() {
+            if matches!(
+                item.status,
+                QueueStatus::Queued
+                    | QueueStatus::Ready
+                    | QueueStatus::Downloading
+                    | QueueStatus::Extracting
+            ) {
+                item.status = QueueStatus::Failed;
+                item.done = 0;
+                item.total = 0;
+                item.error = Some(String::from(message));
             }
-            self.last_draw = now;
-            draw_progress(
-                self.screen,
-                self.name,
-                "Extracting ISO...",
-                self.written,
-                0,
-                "",
-                "Circle Cancel",
-            );
-            self.screen.present();
         }
-        Ok(())
-    }
+        q.running = false;
+    });
 }
 
-fn download_and_repackage(
-    screen: &Screen,
-    client: &mut Option<HttpClient>,
-    job: &NpsJob,
-    storage: &str,
-) -> Result<String, JobError> {
-    // Also covers completion from a previous session or the case where the
-    // index was refreshed after this entry was selected.
-    for device in ["ms0:", "ef0:"] {
-        let path = download::iso_path(device, &job.title_id);
-        if sysio::exists(&path) {
-            return Ok(path);
-        }
-    }
+/// Background queue manager. Downloads run here while the extraction worker
+/// processes the previously downloaded PKG; the UI thread only observes the
+/// shared queue, so browsing and animation stay responsive.
+unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i32 {
+    let mut client: Option<HttpClient> = None;
+    let mut worker = ExtractWorker::new();
+    let mut active_extract: Option<u32> = None;
+    let mut running_cleared = false;
 
-    if !job.url.starts_with("http://") {
-        return Err(JobError::Failed {
-            heading: "Download failed",
-            message: String::from("Only http:// NPS links are supported"),
-            detail: job.name.clone(),
-        });
-    }
-
+    let storage = with_queue(|q| q.storage_device);
     let iso_dir = download::iso_dir(storage);
     if !sysio::mkdir_all(&iso_dir) {
-        return Err(JobError::Failed {
-            heading: "Download failed",
-            message: String::from("Could not create ISO folder"),
-            detail: iso_dir,
-        });
+        fail_pending_queue("Could not create ISO folder");
+        QUEUE_CANCEL.store(false, Ordering::Relaxed);
+        unsafe {
+            sys::sceKernelExitDeleteThread(0);
+        }
+        return 0;
     }
     let cache_dir = download::cache_dir(storage);
     if !sysio::mkdir_all(&cache_dir) {
-        return Err(JobError::Failed {
-            heading: "Download failed",
-            message: String::from("Could not create cache folder"),
-            detail: cache_dir,
-        });
+        fail_pending_queue("Could not create cache folder");
+        QUEUE_CANCEL.store(false, Ordering::Relaxed);
+        unsafe {
+            sys::sceKernelExitDeleteThread(0);
+        }
+        return 0;
     }
 
-    let part = download::pkg_part_path(storage, &job.title_id);
-    let temp_iso = download::iso_temp_path(storage, &job.title_id);
-    let final_iso = download::iso_path(storage, &job.title_id);
+    loop {
+        if QUEUE_CANCEL.load(Ordering::Relaxed) {
+            break;
+        }
 
-    let existing = if sysio::exists(&part) {
-        sysio::file_size(&part).unwrap_or(0)
-    } else {
-        0
-    };
-    let plan = download::plan_resume(existing, job.size);
-    if !matches!(plan, ResumePlan::Complete) {
-        if client.is_none() {
-            draw_progress(
-                screen,
-                &job.name,
-                "Starting network...",
-                0,
-                0,
-                "Loading PSP network modules",
-                "",
-            );
-            screen.present();
-            match HttpClient::new() {
-                Ok(new_client) => *client = Some(new_client),
-                Err(err) => {
-                    return Err(JobError::Failed {
-                        heading: "Network failed",
-                        message: format!("{err}"),
-                        detail: job.name.clone(),
+        // Reap or report progress from the extraction worker.
+        if let Some(id) = active_extract {
+            if worker.poll().is_some() {
+                let outcome = worker.finish();
+                active_extract = None;
+                with_queue(|q| apply_extraction_by_id(q, id, outcome));
+            } else {
+                let written = worker.written();
+                with_queue(|q| {
+                    if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                        item.done = written;
+                    }
+                });
+            }
+        }
+
+        // Start extracting the next downloaded PKG whenever the worker is free.
+        if active_extract.is_none() {
+            let ready = with_queue(|q| {
+                q.items
+                    .iter()
+                    .find(|item| item.status == QueueStatus::Ready)
+                    .map(|item| (item.id, item.title_id.clone(), q.storage_device))
+            });
+            if let Some((id, title_id, storage)) = ready {
+                let part = download::pkg_part_path(storage, &title_id);
+                let temp = download::iso_temp_path(storage, &title_id);
+                let final_iso = download::iso_path(storage, &title_id);
+                if sysio::exists(&final_iso) {
+                    let _ = sysio::remove(&part);
+                    with_queue(|q| {
+                        if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                            item.status = QueueStatus::Done;
+                            item.done = item.size;
+                            item.total = item.size;
+                            item.error = None;
+                        }
+                        q.done_generation = q.done_generation.wrapping_add(1);
+                    });
+                } else if worker.start(&part, &temp, &final_iso) {
+                    with_queue(|q| {
+                        if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                            item.status = QueueStatus::Extracting;
+                            item.done = 0;
+                            item.total = 0;
+                            item.error = None;
+                        }
+                    });
+                    active_extract = Some(id);
+                } else {
+                    let _ = sysio::remove(&part);
+                    with_queue(|q| {
+                        if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                            item.status = QueueStatus::Failed;
+                            item.error = Some(String::from("Could not start extraction"));
+                        }
                     });
                 }
             }
         }
-        if matches!(plan, ResumePlan::Restart) {
-            let _ = sysio::remove(&part);
-        }
 
-        draw_progress(
-            screen,
-            &job.name,
-            "Connecting...",
-            0,
-            job.size,
-            "",
-            "Circle Cancel",
-        );
-        screen.present();
+        // Pull the next queued download. Only this manager mutates active
+        // download state, but the lock keeps UI snapshots consistent.
+        let next = with_queue(|q| {
+            let storage = q.storage_device;
+            let item = q
+                .items
+                .iter_mut()
+                .find(|item| item.status == QueueStatus::Queued)?;
+            let id = item.id;
+            let title_id = item.title_id.clone();
+            let url = item.url.clone();
+            let expected = item.size;
+            item.status = QueueStatus::Downloading;
+            item.done = 0;
+            item.total = expected;
+            item.error = None;
+            Some((id, title_id, url, expected, storage))
+        });
 
-        let name = job.name.clone();
-        let mut last_draw: Option<i64> = None;
-        let mut on_progress = |done: u64, total: u64| -> bool {
-            let now = now_us();
-            let should_draw = match last_draw {
-                None => true,
-                Some(previous) => done >= total || now.saturating_sub(previous) >= 100_000,
-            };
-            if !should_draw {
-                return true;
-            }
-            last_draw = Some(now);
-            draw_progress(
-                screen,
-                &name,
-                "Downloading...",
-                done,
-                total,
-                "",
-                "Circle Cancel",
-            );
-            screen.present();
-            !cancel_pressed()
-        };
-        let mut should_cancel = || cancel_pressed();
-
-        let Some(http_client) = client.as_ref() else {
-            return Err(JobError::Failed {
-                heading: "Network failed",
-                message: String::from("Network client was not initialized"),
-                detail: job.name.clone(),
-            });
-        };
-        match http_client.download_to_file(
-            &job.url,
-            &part,
-            job.size,
-            &mut on_progress,
-            &mut should_cancel,
-        ) {
-            Ok(()) => {}
-            Err(http::Error::Canceled) => return Err(JobError::Canceled),
-            Err(err) => {
-                return Err(JobError::Failed {
-                    heading: "Download failed",
-                    message: format!("{err}"),
-                    detail: job.name.clone(),
+        if let Some((id, title_id, url, expected, storage)) = next {
+            let part = download::pkg_part_path(storage, &title_id);
+            if find_existing_iso(&title_id, storage).is_some() {
+                let _ = sysio::remove(&part);
+                with_queue(|q| {
+                    if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                        item.status = QueueStatus::Done;
+                        item.done = item.size;
+                        item.total = item.size;
+                        item.error = None;
+                    }
+                    q.done_generation = q.done_generation.wrapping_add(1);
                 });
+                continue;
             }
+            let existing = if sysio::exists(&part) {
+                sysio::file_size(&part).unwrap_or(0)
+            } else {
+                0
+            };
+            let plan = download::plan_resume(existing, expected);
+            if matches!(plan, ResumePlan::Complete) {
+                with_queue(|q| {
+                    if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                        item.status = QueueStatus::Ready;
+                        item.done = expected;
+                        item.total = expected;
+                    }
+                });
+                continue;
+            }
+            if matches!(plan, ResumePlan::Restart) {
+                let _ = sysio::remove(&part);
+            }
+            if !url.starts_with("http://") {
+                with_queue(|q| {
+                    if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                        item.status = QueueStatus::Failed;
+                        item.error = Some(String::from("Only http:// NPS links are supported"));
+                    }
+                });
+                continue;
+            }
+            if QUEUE_CANCEL.load(Ordering::Relaxed) {
+                with_queue(|q| {
+                    if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                        item.status = QueueStatus::Queued;
+                        item.error = None;
+                    }
+                });
+                break;
+            }
+            if client.is_none() {
+                match HttpClient::new() {
+                    Ok(new_client) => client = Some(new_client),
+                    Err(err) => {
+                        with_queue(|q| {
+                            if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                                item.status = QueueStatus::Failed;
+                                item.error = Some(format!("{err}"));
+                            }
+                        });
+                        break;
+                    }
+                }
+            }
+            let start_offset = if matches!(plan, ResumePlan::Restart) {
+                0
+            } else {
+                existing
+            };
+            with_queue(|q| {
+                if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                    item.done = start_offset;
+                    item.total = expected;
+                }
+            });
+
+            let result = {
+                let worker_ref = &worker;
+                let extract_id = active_extract;
+                let mut on_progress = |done: u64, total: u64| -> bool {
+                    let written = worker_ref.written();
+                    with_queue(|q| {
+                        if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                            item.done = done;
+                            item.total = total;
+                        }
+                        if let Some(extract_id) = extract_id {
+                            if let Some(item) =
+                                q.items.iter_mut().find(|item| item.id == extract_id)
+                            {
+                                item.done = written;
+                            }
+                        }
+                    });
+                    !QUEUE_CANCEL.load(Ordering::Relaxed)
+                };
+                let mut should_cancel = || QUEUE_CANCEL.load(Ordering::Relaxed);
+                match client.as_ref() {
+                    Some(http_client) => http_client.download_to_file(
+                        &url,
+                        &part,
+                        expected,
+                        &mut on_progress,
+                        &mut should_cancel,
+                    ),
+                    None => Err(http::Error::Canceled),
+                }
+            };
+            match result {
+                Ok(()) => {
+                    with_queue(|q| {
+                        if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                            item.status = QueueStatus::Ready;
+                            item.done = expected;
+                            item.total = expected;
+                            item.error = None;
+                        }
+                    });
+                }
+                Err(http::Error::Canceled) => {
+                    let partial = if sysio::exists(&part) {
+                        sysio::file_size(&part).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    with_queue(|q| {
+                        if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                            item.status = QueueStatus::Queued;
+                            item.done = partial;
+                            item.total = expected;
+                            item.error = None;
+                        }
+                    });
+                    if !QUEUE_CANCEL.load(Ordering::Relaxed) {
+                        with_queue(|q| {
+                            if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                                item.status = QueueStatus::Failed;
+                                item.error = Some(String::from("Download canceled"));
+                            }
+                        });
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    let partial = if sysio::exists(&part) {
+                        sysio::file_size(&part).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    with_queue(|q| {
+                        if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                            item.status = QueueStatus::Failed;
+                            item.done = partial;
+                            item.total = expected;
+                            item.error = Some(format!("{err}"));
+                        }
+                    });
+                }
+            }
+            continue;
+        }
+
+        // No download to start. If an extraction is still running, keep
+        // polling; otherwise finish once no queued work remains.
+        if active_extract.is_none() {
+            let stopped = with_queue(|q| {
+                let has_work = q.items.iter().any(|item| {
+                    matches!(
+                        item.status,
+                        QueueStatus::Queued
+                            | QueueStatus::Ready
+                            | QueueStatus::Downloading
+                            | QueueStatus::Extracting
+                    )
+                });
+                if !has_work {
+                    q.running = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            if stopped {
+                running_cleared = true;
+                break;
+            }
+            continue;
+        }
+        unsafe {
+            sys::sceKernelDelayThread(15_000);
         }
     }
 
-    draw_progress(
-        screen,
-        &job.name,
-        "Extracting ISO...",
-        0,
-        0,
-        "",
-        "Circle Cancel",
-    );
-    screen.present();
-
-    let _ = sysio::remove(&temp_iso);
-    let Some(pkg_file) = File::open(&part) else {
-        return Err(JobError::Failed {
-            heading: "Extraction failed",
-            message: String::from("Could not open downloaded PKG"),
-            detail: part,
-        });
-    };
-    let Some(temp_file) = File::create(&temp_iso) else {
-        return Err(JobError::Failed {
-            heading: "Extraction failed",
-            message: String::from("Could not create temporary ISO"),
-            detail: temp_iso,
-        });
-    };
-
-    let mut sink = ExtractSink {
-        file: temp_file,
-        screen,
-        name: &job.name,
-        written: 0,
-        last_draw: now_us(),
-        canceled: false,
-    };
-    let result = pkg::extract_eboot_iso(&pkg_file, &mut sink);
-    let canceled = sink.canceled;
-    drop(sink);
-    drop(pkg_file);
-
-    if canceled {
-        let _ = sysio::remove(&temp_iso);
-        return Err(JobError::Canceled);
-    }
-    if let Err(err) = result {
-        let _ = sysio::remove(&temp_iso);
-        // A complete but corrupt PKG cannot be repaired by resuming it.
-        let _ = sysio::remove(&part);
-        return Err(JobError::Failed {
-            heading: "Extraction failed",
-            message: format!("{err}"),
-            detail: job.name.clone(),
+    if !running_cleared {
+        if let Some(id) = active_extract.take() {
+            worker.cancel();
+            let outcome = worker.finish();
+            with_queue(|q| apply_extraction_by_id(q, id, outcome));
+        }
+        with_queue(|q| {
+            q.running = false;
         });
     }
-
-    if sysio::exists(&final_iso) {
-        let _ = sysio::remove(&temp_iso);
-        return Ok(final_iso);
+    QUEUE_CANCEL.store(false, Ordering::Relaxed);
+    unsafe {
+        sys::sceKernelExitDeleteThread(0);
     }
-    if !sysio::rename(&temp_iso, &final_iso) {
-        let _ = sysio::remove(&temp_iso);
-        return Err(JobError::Failed {
-            heading: "Extraction failed",
-            message: String::from("Could not save ISO image"),
-            detail: final_iso,
-        });
-    }
-    let _ = sysio::remove(&part);
-    Ok(final_iso)
+    0
 }
 
 fn just_pressed(now: sys::CtrlButtons, prev: sys::CtrlButtons, button: sys::CtrlButtons) -> bool {
@@ -1246,180 +2372,466 @@ impl NavRepeat {
     }
 }
 
+fn find_existing_iso(title_id: &str, storage: &str) -> Option<String> {
+    for device in [storage, "ms0:", "ef0:"] {
+        let path = download::iso_path(device, title_id);
+        if sysio::exists(&path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn rebuild_after_query(
+    library: &Library,
+    query: &str,
+    region_filter: Option<Region>,
+) -> Vec<usize> {
+    build_view(library, query, region_filter)
+}
+
+fn reload_library_preserving(
+    library: &mut Library,
+    sort: SortOrder,
+    query: &str,
+    region_filter: Option<Region>,
+    visible: &mut Vec<usize>,
+    selected: &mut usize,
+    scroll: &mut usize,
+    highlight_fp: &mut i32,
+) {
+    let previous_id = visible
+        .get(*selected)
+        .and_then(|&index| library.games.get(index))
+        .and_then(|game| game.title_id)
+        .map(|id| String::from(library.text(id)));
+    let previous_path = visible
+        .get(*selected)
+        .and_then(|&index| library.games.get(index))
+        .map(|game| String::from(library.text(game.path)));
+    *library = load_library();
+    sort_library(library, sort);
+    *visible = build_view(library, query, region_filter);
+    *selected = 0;
+    if let Some(path) = previous_path.as_deref() {
+        if let Some(pos) = visible.iter().position(|&index| {
+            let game = &library.games[index];
+            matches!(game.source, Source::Local) && library.text(game.path) == path
+        }) {
+            *selected = pos;
+        } else if let Some(id) = previous_id.as_deref() {
+            if let Some(pos) = visible.iter().position(|&index| {
+                let game = &library.games[index];
+                game.title_id.map(|id| library.text(id)) == Some(id)
+            }) {
+                *selected = pos;
+            }
+        }
+    }
+    if *selected >= visible.len() {
+        *selected = visible.len().saturating_sub(1);
+    }
+    *scroll = 0;
+    adjust_scroll(scroll, *selected, visible.len());
+    *highlight_fp = (*selected).saturating_sub(*scroll) as i32 * 16;
+}
+
 pub fn run() {
     unsafe {
         sys::sceCtrlSetSamplingCycle(0);
         sys::sceCtrlSetSamplingMode(sys::CtrlMode::Analog);
     }
+    init_queue_sync();
 
     let screen = Screen::new();
     let mut library = load_library();
+    let mut query = String::new();
+    let mut region_filter: Option<Region> = None;
+    let mut sort = SortOrder::NameAsc;
+    let mut visible = build_view(&library, &query, region_filter);
     let mut selected = 0usize;
     let mut scroll = 0usize;
+    let mut highlight_fp = 0i32;
+    let mut page = Page::Library;
+    let mut search_cursor = 0usize;
+    let mut queue_selected = 0usize;
+    let mut queue_scroll = 0usize;
+    let mut seen_done_generation = with_queue(|q| q.done_generation);
     let mut prev = sys::CtrlButtons::empty();
-    let mut state = State::List;
-    let mut client: Option<HttpClient> = None;
+    let mut state = State::Normal;
     let mut redraw = true;
     let mut anim_frame: u32 = 0;
-    let mut highlight_fp: i32 = 0;
     let mut nav_repeat = NavRepeat::new();
+    let mut last_present_us = now_us();
 
     loop {
         let now = read_buttons();
         let time = now_us();
         let mut changed = false;
 
-        if !matches!(&state, State::List) {
+        if !matches!(&state, State::Normal) {
             if just_pressed(now, prev, sys::CtrlButtons::CROSS)
                 || just_pressed(now, prev, sys::CtrlButtons::CIRCLE)
                 || just_pressed(now, prev, sys::CtrlButtons::TRIANGLE)
                 || just_pressed(now, prev, sys::CtrlButtons::START)
             {
-                state = State::List;
+                state = State::Normal;
                 changed = true;
             }
         } else {
-            if nav_repeat.pressed(now, prev, sys::CtrlButtons::UP, time) && selected > 0 {
-                selected -= 1;
-                changed = true;
-            }
-            if nav_repeat.pressed(now, prev, sys::CtrlButtons::DOWN, time)
-                && selected + 1 < library.games.len()
-            {
-                selected += 1;
-                changed = true;
-            }
-            if nav_repeat.pressed(now, prev, sys::CtrlButtons::LEFT, time) {
-                selected = selected.saturating_sub(VISIBLE_ROWS);
-                changed = true;
-            }
-            if nav_repeat.pressed(now, prev, sys::CtrlButtons::RIGHT, time)
-                && !library.games.is_empty()
-            {
-                let next = selected.saturating_add(VISIBLE_ROWS);
-                selected = if next < library.games.len() {
-                    next
-                } else {
-                    library.games.len() - 1
+            if just_pressed(now, prev, sys::CtrlButtons::LTRIGGER) {
+                page = match page {
+                    Page::Library => Page::Queue,
+                    Page::Queue => Page::Search,
+                    Page::Search => Page::Library,
                 };
                 changed = true;
             }
-            if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
-                let previous_id = library
-                    .games
-                    .get(selected)
-                    .and_then(|game| game.title_id)
-                    .map(|id| String::from(library.text(id)));
-                let previous_path = library
-                    .games
-                    .get(selected)
-                    .map(|game| String::from(library.text(game.path)));
-                library = load_library();
-                if let Some(pos) = library.games.iter().position(|game| {
-                    matches!(game.source, Source::Local)
-                        && previous_path.as_deref() == Some(library.text(game.path))
-                }) {
-                    selected = pos;
-                } else if let Some(id) = previous_id {
-                    if let Some(pos) = library.games.iter().position(|game| {
-                        game.title_id.map(|id| library.text(id)) == Some(id.as_str())
-                    }) {
-                        selected = pos;
-                    }
-                }
-                if selected >= library.games.len() {
-                    selected = library.games.len().saturating_sub(1);
-                }
+            if just_pressed(now, prev, sys::CtrlButtons::RTRIGGER) {
+                page = match page {
+                    Page::Library => Page::Search,
+                    Page::Search => Page::Queue,
+                    Page::Queue => Page::Library,
+                };
                 changed = true;
             }
-            if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
-                changed = true;
-                let action = library
-                    .games
-                    .get(selected)
-                    .copied()
-                    .map(|game| match game.source {
-                        Source::Local => ListAction::Local {
-                            path: String::from(library.text(game.path)),
-                            name: String::from(library.text(game.name)),
-                            has_eboot_old: game.has_eboot_old,
-                            title_id: game.title_id.map(|id| String::from(library.text(id))),
-                        },
-                        Source::Nps { url } => ListAction::Nps(NpsJob {
-                            title_id: game
-                                .title_id
-                                .map(|id| String::from(library.text(id)))
-                                .unwrap_or_default(),
-                            url: String::from(library.text(url)),
-                            name: String::from(library.text(game.name)),
-                            size: game.size,
-                        }),
-                    });
-                match action {
-                    Some(ListAction::Local {
-                        path,
-                        name,
-                        has_eboot_old,
-                        title_id,
-                    }) => {
-                        draw_launching_local(&screen, &name, &path);
-                        screen.present();
-                        let code =
-                            systemctrl::launch_iso(&path, has_eboot_old, title_id.as_deref());
-                        state = State::LaunchFailed(code);
+
+            match page {
+                Page::Library => {
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::UP, time) && selected > 0 {
+                        selected -= 1;
+                        changed = true;
                     }
-                    Some(ListAction::Nps(job)) => {
-                        let storage = library.storage_device;
-                        match download_and_repackage(&screen, &mut client, &job, storage) {
-                            Ok(iso_path) => {
-                                library = load_library();
-                                if let Some(pos) = library.games.iter().position(|game| {
-                                    matches!(game.source, Source::Local)
-                                        && library.text(game.path) == iso_path
-                                }) {
-                                    selected = pos;
-                                    if let Some(game) = library.games.get(selected) {
-                                        draw_launching(&screen, &library, game);
-                                        screen.present();
-                                        let title_id = game.title_id.map(|id| library.text(id));
-                                        let code = systemctrl::launch_iso(
-                                            library.text(game.path),
-                                            game.has_eboot_old,
-                                            title_id,
-                                        );
-                                        state = State::LaunchFailed(code);
-                                    }
-                                } else {
-                                    if selected >= library.games.len() {
-                                        selected = library.games.len().saturating_sub(1);
-                                    }
-                                    state = State::List;
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::DOWN, time)
+                        && selected + 1 < visible.len()
+                    {
+                        selected += 1;
+                        changed = true;
+                    }
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::LEFT, time) {
+                        selected = selected.saturating_sub(VISIBLE_ROWS);
+                        changed = true;
+                    }
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::RIGHT, time)
+                        && !visible.is_empty()
+                    {
+                        let next = selected.saturating_add(VISIBLE_ROWS);
+                        selected = if next < visible.len() {
+                            next
+                        } else {
+                            visible.len() - 1
+                        };
+                        changed = true;
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::SQUARE) {
+                        sort = sort.next();
+                        sort_library(&mut library, sort);
+                        visible = rebuild_after_query(&library, &query, region_filter);
+                        selected = 0;
+                        scroll = 0;
+                        highlight_fp = 0;
+                        changed = true;
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::SELECT) {
+                        region_filter = next_region_filter(region_filter);
+                        visible = rebuild_after_query(&library, &query, region_filter);
+                        selected = 0;
+                        scroll = 0;
+                        highlight_fp = 0;
+                        changed = true;
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
+                        reload_library_preserving(
+                            &mut library,
+                            sort,
+                            &query,
+                            region_filter,
+                            &mut visible,
+                            &mut selected,
+                            &mut scroll,
+                            &mut highlight_fp,
+                        );
+                        changed = true;
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
+                        changed = true;
+                        if let Some(&game_index) = visible.get(selected) {
+                            let game = library.games[game_index];
+                            match game.source {
+                                Source::Local => {
+                                    let path = String::from(library.text(game.path));
+                                    let name = String::from(library.text(game.name));
+                                    draw_launching_local(&screen, &name, &path);
+                                    screen.present();
+                                    let title_id = game.title_id.map(|id| library.text(id));
+                                    let code =
+                                        systemctrl::launch_iso(&path, game.has_eboot_old, title_id);
+                                    state = State::LaunchFailed(code);
                                 }
-                            }
-                            Err(JobError::Canceled) => {
-                                state = State::List;
-                            }
-                            Err(JobError::Failed {
-                                heading,
-                                message,
-                                detail,
-                            }) => {
-                                state = State::DownloadFailed {
-                                    heading,
-                                    message,
-                                    detail,
-                                };
+                                Source::Nps { url } => {
+                                    let title_id = game
+                                        .title_id
+                                        .map(|id| String::from(library.text(id)))
+                                        .unwrap_or_default();
+                                    if title_id.is_empty() {
+                                        continue;
+                                    }
+                                    let existing_status = with_queue(|q| {
+                                        q.items
+                                            .iter()
+                                            .find(|item| item.title_id == title_id)
+                                            .map(|item| item.status)
+                                    });
+                                    if let Some(status) = existing_status {
+                                        if matches!(
+                                            status,
+                                            QueueStatus::Queued
+                                                | QueueStatus::Done
+                                                | QueueStatus::Failed
+                                        ) {
+                                            let len = with_queue(|q| {
+                                                q.items.retain(|item| item.title_id != title_id);
+                                                q.items.len()
+                                            });
+                                            if queue_selected >= len {
+                                                queue_selected = len.saturating_sub(1);
+                                            }
+                                            adjust_scroll(&mut queue_scroll, queue_selected, len);
+                                        }
+                                    } else {
+                                        let item = QueueItem {
+                                            id: 0,
+                                            title_id,
+                                            name: String::from(library.text(game.name)),
+                                            url: String::from(library.text(url)),
+                                            size: game.size,
+                                            status: QueueStatus::Queued,
+                                            done: 0,
+                                            total: game.size,
+                                            error: None,
+                                        };
+                                        push_queue_item(item, library.storage_device);
+                                    }
+                                }
                             }
                         }
                     }
-                    None => {}
+                    adjust_scroll(&mut scroll, selected, visible.len());
+                }
+                Page::Search => {
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::LEFT, time) {
+                        let col = search_cursor % KEY_COLS;
+                        let row = search_cursor / KEY_COLS;
+                        let new_col = if col == 0 { KEY_COLS - 1 } else { col - 1 };
+                        search_cursor = row * KEY_COLS + new_col;
+                        changed = true;
+                    }
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::RIGHT, time) {
+                        let col = search_cursor % KEY_COLS;
+                        let row = search_cursor / KEY_COLS;
+                        search_cursor = row * KEY_COLS + (col + 1) % KEY_COLS;
+                        changed = true;
+                    }
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::UP, time) {
+                        let col = search_cursor % KEY_COLS;
+                        let row = search_cursor / KEY_COLS;
+                        let new_row = if row == 0 { KEY_ROWS - 1 } else { row - 1 };
+                        search_cursor = new_row * KEY_COLS + col;
+                        changed = true;
+                    }
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::DOWN, time) {
+                        let col = search_cursor % KEY_COLS;
+                        let row = search_cursor / KEY_COLS;
+                        search_cursor = ((row + 1) % KEY_ROWS) * KEY_COLS + col;
+                        changed = true;
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::SQUARE) {
+                        if query.pop().is_some() {
+                            visible = rebuild_after_query(&library, &query, region_filter);
+                            selected = 0;
+                            scroll = 0;
+                            highlight_fp = 0;
+                            changed = true;
+                        }
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
+                        if !query.is_empty() {
+                            query.clear();
+                            visible = rebuild_after_query(&library, &query, region_filter);
+                            selected = 0;
+                            scroll = 0;
+                            highlight_fp = 0;
+                            changed = true;
+                        }
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
+                        let row = (search_cursor / KEY_COLS).min(KEY_ROWS - 1);
+                        let col = search_cursor % KEY_COLS;
+                        let key = SEARCH_KEYS[row][col];
+                        if key == "DONE" {
+                            page = Page::Library;
+                            changed = true;
+                        } else if key == "SPACE" {
+                            if query.len() < 32 {
+                                query.push(' ');
+                                visible = rebuild_after_query(&library, &query, region_filter);
+                                selected = 0;
+                                scroll = 0;
+                                highlight_fp = 0;
+                                changed = true;
+                            }
+                        } else if let Some(ch) = key.chars().next() {
+                            if query.len() < 32 {
+                                query.push(ch);
+                                visible = rebuild_after_query(&library, &query, region_filter);
+                                selected = 0;
+                                scroll = 0;
+                                highlight_fp = 0;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::CIRCLE) {
+                        page = Page::Library;
+                        changed = true;
+                    }
+                }
+                Page::Queue => {
+                    let queue_len = with_queue(|q| q.items.len());
+                    if queue_len == 0 {
+                        queue_selected = 0;
+                        queue_scroll = 0;
+                    } else if queue_selected >= queue_len {
+                        queue_selected = queue_len - 1;
+                    }
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::UP, time)
+                        && queue_selected > 0
+                    {
+                        queue_selected -= 1;
+                        changed = true;
+                    }
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::DOWN, time)
+                        && queue_selected + 1 < queue_len
+                    {
+                        queue_selected += 1;
+                        changed = true;
+                    }
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::LEFT, time) {
+                        queue_selected = queue_selected.saturating_sub(VISIBLE_ROWS);
+                        changed = true;
+                    }
+                    if nav_repeat.pressed(now, prev, sys::CtrlButtons::RIGHT, time) && queue_len > 0
+                    {
+                        let next = queue_selected.saturating_add(VISIBLE_ROWS);
+                        queue_selected = if next < queue_len {
+                            next
+                        } else {
+                            queue_len - 1
+                        };
+                        changed = true;
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::SQUARE) {
+                        let new_len = with_queue(|q| {
+                            if queue_selected < q.items.len() {
+                                let status = q.items[queue_selected].status;
+                                if matches!(
+                                    status,
+                                    QueueStatus::Queued | QueueStatus::Done | QueueStatus::Failed
+                                ) {
+                                    q.items.remove(queue_selected);
+                                }
+                            }
+                            q.items.len()
+                        });
+                        if queue_selected >= new_len {
+                            queue_selected = new_len.saturating_sub(1);
+                        }
+                        changed = true;
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::TRIANGLE) {
+                        let new_len = with_queue(|q| {
+                            q.items.retain(|item| {
+                                !matches!(item.status, QueueStatus::Done | QueueStatus::Failed)
+                            });
+                            q.items.len()
+                        });
+                        if queue_selected >= new_len {
+                            queue_selected = new_len.saturating_sub(1);
+                        }
+                        changed = true;
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
+                        let selected_item = with_queue(|q| {
+                            q.items.get(queue_selected).map(|item| {
+                                (
+                                    item.id,
+                                    item.status,
+                                    item.title_id.clone(),
+                                    item.name.clone(),
+                                )
+                            })
+                        });
+                        if let Some((id, status, title_id, name)) = selected_item {
+                            if status == QueueStatus::Done {
+                                if let Some(path) =
+                                    find_existing_iso(&title_id, library.storage_device)
+                                {
+                                    draw_launching_local(&screen, &name, &path);
+                                    screen.present();
+                                    let code =
+                                        systemctrl::launch_iso(&path, false, Some(&title_id));
+                                    state = State::LaunchFailed(code);
+                                    changed = true;
+                                } else {
+                                    with_queue(|q| {
+                                        if let Some(item) =
+                                            q.items.iter_mut().find(|item| item.id == id)
+                                        {
+                                            item.status = QueueStatus::Failed;
+                                            item.error = Some(String::from("ISO image is missing"));
+                                        }
+                                    });
+                                    changed = true;
+                                }
+                            } else {
+                                let _ = start_queue_if_idle(library.storage_device, true);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if just_pressed(now, prev, sys::CtrlButtons::CIRCLE) {
+                        let running = with_queue(|q| q.running);
+                        if running {
+                            QUEUE_CANCEL.store(true, Ordering::Relaxed);
+                        } else {
+                            page = Page::Library;
+                        }
+                        changed = true;
+                    }
+                    let queue_len = with_queue(|q| q.items.len());
+                    adjust_scroll(&mut queue_scroll, queue_selected, queue_len);
                 }
             }
-            adjust_scroll(&mut scroll, selected, library.games.len());
         }
 
-        let list_animating = matches!(&state, State::List);
-        if list_animating {
+        let generation = with_queue(|q| q.done_generation);
+        if generation != seen_done_generation {
+            seen_done_generation = generation;
+            reload_library_preserving(
+                &mut library,
+                sort,
+                &query,
+                region_filter,
+                &mut visible,
+                &mut selected,
+                &mut scroll,
+                &mut highlight_fp,
+            );
+            changed = true;
+        }
+
+        let animating = matches!(&state, State::Normal);
+        if animating && page == Page::Library {
             let target_fp = (selected.saturating_sub(scroll) as i32) * 16;
             let diff = target_fp - highlight_fp;
             if diff > 32 || diff < -32 {
@@ -1434,31 +2846,76 @@ pub fn run() {
         if changed {
             redraw = true;
         }
-        if redraw || list_animating {
+        // While the background manager and extractor use the single PSP CPU,
+        // pace decorative redraws at ~30 fps. Input-driven redraws stay prompt.
+        let queue_running_now = if animating {
+            with_queue(|q| q.running)
+        } else {
+            false
+        };
+        let paced_animation =
+            animating && (!queue_running_now || time.saturating_sub(last_present_us) >= 33_000);
+        let did_draw = redraw || paced_animation;
+        if did_draw {
             match &state {
-                State::List => draw_list(
-                    &screen,
-                    &library,
-                    selected,
-                    scroll,
-                    highlight_fp,
-                    anim_frame,
-                ),
-                State::LaunchFailed(code) => {
-                    draw_failure(&screen, &library, library.games.get(selected), *code)
+                State::Normal => {
+                    let queue_lock = QueueLock::acquire();
+                    let queue = queue_lock.get();
+                    let queue_running = queue.running;
+                    match page {
+                        Page::Library => draw_library(
+                            &screen,
+                            &library,
+                            &visible,
+                            selected,
+                            scroll,
+                            highlight_fp,
+                            anim_frame,
+                            &query,
+                            region_filter,
+                            sort,
+                            &queue.items,
+                            queue_running,
+                        ),
+                        Page::Search => draw_search(
+                            &screen,
+                            &library,
+                            &visible,
+                            &query,
+                            search_cursor,
+                            anim_frame,
+                            &queue.items,
+                            queue_running,
+                        ),
+                        Page::Queue => draw_queue(
+                            &screen,
+                            &library,
+                            &queue.items,
+                            queue_selected,
+                            queue_scroll,
+                            anim_frame,
+                            queue_running,
+                        ),
+                    }
                 }
-                State::DownloadFailed {
-                    heading,
-                    message,
-                    detail,
-                } => draw_problem(&screen, heading, message, detail),
+                State::LaunchFailed(code) => {
+                    let game = visible
+                        .get(selected)
+                        .and_then(|&index| library.games.get(index));
+                    draw_failure(&screen, &library, game, *code);
+                }
             }
             screen.present();
             redraw = false;
+            last_present_us = now_us();
+        } else if queue_running_now {
+            unsafe {
+                sys::sceKernelDelayThread(8_000);
+            }
         } else {
             screen.wait_vblank();
         }
-        if list_animating {
+        if animating && did_draw {
             anim_frame = anim_frame.wrapping_add(1);
         }
         prev = now;

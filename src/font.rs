@@ -21,9 +21,11 @@ const MAX_GLYPH_H: usize = 24;
 const GLYPH_PIXELS: usize = MAX_GLYPH_W * MAX_GLYPH_H;
 const MAP_LEN: usize = 65536;
 const ELLIPSIS: &str = "...";
+const SCALE_NUM: i32 = 2;
+const SCALE_DEN: i32 = 3;
 
 /// Baseline offset from the top of a text line, in pixels.
-pub const ASCENT: usize = 16;
+pub const ASCENT: usize = 11;
 
 const ALLOC_HEADER: usize = 16;
 
@@ -75,6 +77,53 @@ pub struct Font {
     glyphs: Vec<Glyph>,
     /// Unicode BMP code point -> glyph index + 1 (0 means not loaded yet).
     map: Vec<u16>,
+}
+
+fn scale_metric(value: i32) -> i32 {
+    if value >= 0 {
+        (value * SCALE_NUM + SCALE_DEN / 2) / SCALE_DEN
+    } else {
+        (value * SCALE_NUM - SCALE_DEN / 2) / SCALE_DEN
+    }
+}
+
+fn scale_glyph(
+    width: usize,
+    height: usize,
+    source: &[u8; GLYPH_PIXELS],
+) -> (usize, usize, [u8; GLYPH_PIXELS]) {
+    let mut out = [0u8; GLYPH_PIXELS];
+    if width == 0 || height == 0 {
+        return (0, 0, out);
+    }
+    let dst_w = ((width as i32 * SCALE_NUM + SCALE_DEN / 2) / SCALE_DEN).max(1) as usize;
+    let dst_h = ((height as i32 * SCALE_NUM + SCALE_DEN / 2) / SCALE_DEN).max(1) as usize;
+    for dy in 0..dst_h {
+        // Bilinear sample at ((2*dy+1)*den - num) / (2*num), represented in 1/4 pixels.
+        let sy4 = ((2 * dy as i32 + 1) * SCALE_DEN - SCALE_NUM) * 4 / (2 * SCALE_NUM);
+        let sy = (sy4 >> 2).max(0) as usize;
+        let fy = (sy4 & 3).max(0) as u32;
+        let sy1 = (sy + 1).min(height - 1);
+        for dx in 0..dst_w {
+            let sx4 = ((2 * dx as i32 + 1) * SCALE_DEN - SCALE_NUM) * 4 / (2 * SCALE_NUM);
+            let sx = (sx4 >> 2).max(0) as usize;
+            let fx = (sx4 & 3).max(0) as u32;
+            let sx1 = (sx + 1).min(width - 1);
+            let sy = sy.min(height - 1);
+            let sx = sx.min(width - 1);
+            let a00 = source[sy * MAX_GLYPH_W + sx] as u32;
+            let a10 = source[sy * MAX_GLYPH_W + sx1] as u32;
+            let a01 = source[sy1 * MAX_GLYPH_W + sx] as u32;
+            let a11 = source[sy1 * MAX_GLYPH_W + sx1] as u32;
+            let w00 = (4 - fx) * (4 - fy);
+            let w10 = fx * (4 - fy);
+            let w01 = (4 - fx) * fy;
+            let w11 = fx * fy;
+            let value = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11) >> 4;
+            out[dy * MAX_GLYPH_W + dx] = value.min(255) as u8;
+        }
+    }
+    (dst_w, dst_h, out)
 }
 
 impl Font {
@@ -160,7 +209,7 @@ impl Font {
 
     fn cache_fallback(&mut self, code: u16) -> Option<usize> {
         if code == b'?' as u16 {
-            return self.cache_blank(code, (8 << 6) as i32);
+            return self.cache_blank(code, ((8 << 6) as i32 * SCALE_NUM) / SCALE_DEN);
         }
         let fallback = self.glyph_index('?')?;
         self.map[code as usize] = (fallback + 1) as u16;
@@ -217,14 +266,15 @@ impl Font {
         if self.glyphs.len() >= u16::MAX as usize {
             return None;
         }
+        let (scaled_w, scaled_h, scaled_pixels) = scale_glyph(width, height, &pixels);
         let index = self.glyphs.len();
         self.glyphs.push(Glyph {
-            advance: info.sfp26_advance_h,
-            left: info.bitmap_left as i32,
-            top: info.bitmap_top as i32,
-            width: width as u8,
-            height: height as u8,
-            pixels,
+            advance: (info.sfp26_advance_h * SCALE_NUM + SCALE_DEN / 2) / SCALE_DEN,
+            left: scale_metric(info.bitmap_left as i32),
+            top: scale_metric(info.bitmap_top as i32),
+            width: scaled_w as u8,
+            height: scaled_h as u8,
+            pixels: scaled_pixels,
         });
         self.map[code as usize] = (index + 1) as u16;
         Some(index)

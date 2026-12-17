@@ -9,6 +9,7 @@ mod http;
 mod sysio;
 mod systemctrl;
 mod ui;
+mod worker;
 
 psp::module!("pkgp", 1, 0);
 
