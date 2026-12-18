@@ -53,6 +53,16 @@ pub fn error_log_path(device: &str) -> String {
     format!("{}/errors.log", cache_dir(device))
 }
 
+/// Persisted download queue metadata, restored on the next launch.
+pub fn queue_path(device: &str) -> String {
+    format!("{}/queue.tsv", cache_dir(device))
+}
+
+/// Temporary file used while atomically updating the persisted queue.
+pub fn queue_part_path(device: &str) -> String {
+    format!("{}/queue.tsv.part", cache_dir(device))
+}
+
 /// Turns a title ID into a safe single path component.
 ///
 /// Valid NPS title IDs (letters and digits) are returned unchanged. Any other

@@ -334,10 +334,11 @@ impl Screen {
         }
     }
 
-    /// Blits a 14×14 RGBA thumbnail with source-over alpha blending.
+    /// Blits a cached 14×14 RGBA thumbnail, downsampled to an 11×11 rounded tile.
     pub fn draw_thumbnail(&self, x: usize, y: usize, pixels: &[u8]) {
-        const SIZE: usize = 14;
-        if pixels.len() < SIZE * SIZE * 4 {
+        const SOURCE: usize = 14;
+        const SIZE: usize = 11;
+        if pixels.len() < SOURCE * SOURCE * 4 {
             return;
         }
         for py in 0..SIZE {
@@ -346,6 +347,7 @@ impl Screen {
                 break;
             }
             let inset = rounded_inset(py, SIZE, 3);
+            let sy = py * SOURCE / SIZE;
             let row = unsafe { self.fb_ptr().add(py_abs * STRIDE) };
             for px in 0..SIZE {
                 if px < inset || px >= SIZE - inset {
@@ -355,7 +357,8 @@ impl Screen {
                 if px_abs >= WIDTH {
                     break;
                 }
-                let offset = (py * SIZE + px) * 4;
+                let sx = px * SOURCE / SIZE;
+                let offset = (sy * SOURCE + sx) * 4;
                 let alpha = pixels[offset + 3];
                 if alpha == 0 {
                     continue;
@@ -534,52 +537,52 @@ impl Screen {
         let y = y as i32;
         match icon {
             ButtonIcon::Cross => {
-                for i in 0..10 {
+                for i in 0..7 {
                     self.put_pixel(x + 1 + i, y + 1 + i, BUTTON_CROSS);
                     self.put_pixel(x + 2 + i, y + 1 + i, BUTTON_CROSS);
-                    self.put_pixel(x + 10 - i, y + 1 + i, BUTTON_CROSS);
-                    self.put_pixel(x + 11 - i, y + 1 + i, BUTTON_CROSS);
+                    self.put_pixel(x + 8 - i, y + 1 + i, BUTTON_CROSS);
+                    self.put_pixel(x + 9 - i, y + 1 + i, BUTTON_CROSS);
                 }
             }
             ButtonIcon::Circle => {
-                for py in 0..12 {
-                    for px in 0..12 {
-                        let dx = px * 2 - 11;
-                        let dy = py * 2 - 11;
+                for py in 0..10 {
+                    for px in 0..10 {
+                        let dx = px * 2 - 9;
+                        let dy = py * 2 - 9;
                         let d2 = dx * dx + dy * dy;
-                        if (64..=121).contains(&d2) {
+                        if (42..=81).contains(&d2) {
                             self.put_pixel(x + px, y + py, BUTTON_CIRCLE);
                         }
                     }
                 }
             }
             ButtonIcon::Triangle => {
-                self.draw_line(x + 6, y + 1, x + 1, y + 10, BUTTON_TRIANGLE);
-                self.draw_line(x + 6, y + 1, x + 11, y + 10, BUTTON_TRIANGLE);
-                self.draw_line(x + 1, y + 10, x + 11, y + 10, BUTTON_TRIANGLE);
+                self.draw_line(x + 5, y + 1, x + 1, y + 8, BUTTON_TRIANGLE);
+                self.draw_line(x + 5, y + 1, x + 9, y + 8, BUTTON_TRIANGLE);
+                self.draw_line(x + 1, y + 8, x + 9, y + 8, BUTTON_TRIANGLE);
             }
             ButtonIcon::Square => {
-                self.fill_rect(x as usize + 2, y as usize + 2, 8, 2, BUTTON_SQUARE);
-                self.fill_rect(x as usize + 2, y as usize + 9, 8, 2, BUTTON_SQUARE);
-                self.fill_rect(x as usize + 2, y as usize + 2, 2, 9, BUTTON_SQUARE);
-                self.fill_rect(x as usize + 9, y as usize + 2, 2, 9, BUTTON_SQUARE);
+                self.fill_rect(x as usize + 2, y as usize + 1, 6, 2, BUTTON_SQUARE);
+                self.fill_rect(x as usize + 2, y as usize + 8, 6, 1, BUTTON_SQUARE);
+                self.fill_rect(x as usize + 1, y as usize + 1, 2, 8, BUTTON_SQUARE);
+                self.fill_rect(x as usize + 8, y as usize + 1, 1, 8, BUTTON_SQUARE);
             }
             ButtonIcon::Dpad => {
-                self.fill_rect(x as usize + 4, y as usize + 1, 4, 10, BUTTON_DPAD);
-                self.fill_rect(x as usize + 1, y as usize + 4, 10, 4, BUTTON_DPAD);
+                self.fill_rect(x as usize + 3, y as usize + 1, 4, 8, BUTTON_DPAD);
+                self.fill_rect(x as usize + 1, y as usize + 3, 8, 4, BUTTON_DPAD);
             }
         }
     }
 
     pub fn button_hint_width(&self, label: &str) -> usize {
-        17 + self.text_width(label)
+        13 + self.text_width(label)
     }
 
     /// Draws a colored PSP button glyph followed by `label`, returning the x
     /// coordinate after it.
     pub fn button_hint(&self, x: usize, y: usize, icon: ButtonIcon, label: &str, fg: u32) -> usize {
-        self.draw_button_icon(x, y + 3, icon);
-        self.text(x + 17, y, label, fg, COLOR_FOOTER);
+        self.draw_button_icon(x, y + 1, icon);
+        self.text(x + 13, y, label, fg, COLOR_FOOTER);
         x + self.button_hint_width(label)
     }
 

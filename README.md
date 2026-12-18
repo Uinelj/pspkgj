@@ -133,13 +133,16 @@ The first tagged release is `v0.1`. Install the EBOOT at
 The UI is double-buffered in EDRAM: every frame is drawn into an off-screen
 VRAM buffer and flipped at vblank, with an animated XMB-inspired blue wave
 background, drifting motes, a sliding selection bar and a pulsing accent.
-Fonts are rendered at 2/3 of the firmware glyph size (~12 px), so 14 rows fit
-on screen while Japanese text remains readable.
+Fonts are rendered at 1/2 of the firmware glyph size (~9–10 px), so 17 rows
+fit on screen while Japanese text remains readable. Cached 14×14 thumbnails
+are drawn at 11×11 in rows and controls are tightened to match the smaller
+type.
 
 The top bar has three pages — **Library**, **Search** and **Queue** — switched
 with **L/R**. It uses gradient active-tab pills, a live queue status pill
-(`DL 43% EX 12.6M`, `EX 12.6M`, `2 pending`, `2 done`, `Cancelling...`) with
-a pulsing status dot, and bordered installed/NPS counts. When an active
+(`Waiting Wi-Fi...`, `DL 43% 1.8M/s`, `DL 43% 1.8M/s EX 12.6M`, `EX 12.6M`,
+`2 pending`, `2 done`, `Cancelling...`) with a pulsing status dot, and
+bordered installed/NPS counts. When an active
 transfer needs the room, the status pill takes priority and the count pill
 is hidden for that frame.
 
@@ -150,7 +153,7 @@ The UX is built around immediate, legible feedback:
   Queue page both preserve scroll context.
 - **Compact filter chips**: Region and Sort values sit in subtle rounded pills
   with highlighted values; Queue shows `Queue`, `Done` and `Failed` chips plus
-  a pending count.
+  pending and free-space readouts (`1 pending  Free 1.4G`).
 - **Action toasts**: non-destructive actions confirm in a temporary footer
   pill (sort/region changes, queued/removed items, rescans, Keyboard entry,
   search cleared, queue started/cancelled, cleared finished items, and newly
@@ -160,16 +163,21 @@ The UX is built around immediate, legible feedback:
   queue.
 - **Live queue feedback**: the top-bar dot pulses, Queue rows get a thin
   colored progress meter (a filled bar for downloads, a sliding segment while
-  extracting), and completed ISOs reload the Library with a confirmation toast.
-- **Rounded icon tiles**: 14×14 cached thumbnails/clipped rounded image slots
-  with a subtle frame and a gradient placeholder glyph.
+  extracting), transfer speed (`15.4M/s`) appears in the top pill and Queue
+  row, and the selected Queue footer shows full rate + ETA (`15.4 MB/s  ETA
+  4s`). During APCTL startup a `Wi-Fi` badge and `Waiting Wi-Fi...` replace the
+  percentage until the connection is online. Completed ISOs reload the Library
+  with a confirmation toast.
+- **Rounded icon tiles**: cached 14×14 thumbnails clipped and downsampled to
+  11×11 rounded image slots with a subtle frame and a gradient placeholder
+  glyph.
 - **Contextual footer hints**: unavailable actions (e.g. Circle Search when no
   query, Square Remove on an active item) dim, and Circle opens Search from a
   filtered Library.
 
-The library keeps the animated list with colored region badges, 14×14 cached
-game icons, a queued status pip, source/size details and button hints. It
-shows 14 rows and supports:
+The library keeps the animated list with colored region badges, cached game
+icons shown at 11×11, a queued status pip, source/size details and button
+hints. It shows 17 rows and supports:
 
 - **Square** cycles sort order: Name A-Z, Name Z-A, Size small, Size large,
   Region, Title ID.
@@ -183,7 +191,7 @@ shows 14 rows and supports:
 The **Search** page uses the real PSP system keyboard (`sceUtilityOsk`, not
 a custom grid). It shows a prominent search query card with a magnifier,
 current query/placeholder, needs-attention pulse and live match count, followed
-by a full-width preview of up to 13 results with the same region badges and
+by a full-width preview of up to 15 results with the same region badges and
 cached icons as the Library.
 
 - **Cross** opens the PSP on-screen keyboard prefilled with the current query.
@@ -204,10 +212,11 @@ the Search page and shows a `PSP keyboard unavailable` toast rather than
 losing input.
 
 The **Queue** page lists each queued game with a colored status badge
-(`Queued`, `Download`, `Ready`, `Extract`, `Done`, `Failed`), cached icon,
-name and byte size or percentage/bytes, plus the inline activity meter. The
-selected row's details (or its error message) are shown in the footer; failed
-rows show **`Details`** as the Cross action.
+(`Queued`, `Wi-Fi`, `Download`, `Ready`, `Extract`, `Done`, `Failed`), cached
+icon, name and byte size/percentage plus live rate service, and the inline
+activity meter. The selected row's details (or its error message) are shown
+in the footer; active downloads add full speed and ETA there, and failed rows
+show **`Details`** as the Cross action.
 
 - **Cross** on a completed ISO launches it; on a failed item it opens the full
   **Task failed** details card (`Cross Retry`, `Circle Back`); on an idle queue
@@ -226,6 +235,23 @@ title ID, game name, stage-prefixed error message (`Download:`, `Network:`,
 include Wi-Fi/APCTL failures, HTTP status codes (e.g. `Server returned HTTP
 404`), size/resume mismatches, Memory Stick I/O or free-space errors, and
 unsupported/PBP-only extraction errors.
+
+The queue is persisted atomically to
+`<device>:/PSP/GAME/pkgp/cache/queue.tsv` whenever entries are added, removed,
+retried or change state. On the next launch queued/ready items are restored,
+active transfers become `Queued` and resume automatically (with partial
+`.pkg.part` files), while `Done` and `Failed` rows and their errors remain.
+Deleting `queue.tsv` starts with an empty queue without touching downloaded
+ISOs.
+
+Before queueing or starting work, pkgp checks the storage device's free space
+and reserves both the remaining PKG bytes and an equal workspace estimate for
+the eventual ISO. If the queue would not fit, it refuses with a warning toast
+such as `Not enough space: need 1.7G, free 1.4G` instead of failing later with
+a Memory Stick write error. The Queue filter bar shows current free space
+(`Free 1.4G`); extraction also re-checks free space before starting. The ISO
+workspace reservation is an estimate because the final decompressed ISO size
+is only known during extraction.
 
 Put `.iso` images in `ms0:/ISO` (or `ef0:/ISO`); subdirectories are scanned up
 to four levels deep. Start **pkgp** from the PSP's Game menu.
@@ -277,8 +303,8 @@ the PSP library keeps all displayed strings in one compact arena.
 Text uses the PSP firmware's built-in PGF font library (`sceLibFont`),
 selecting the Japanese font (`jpn0.pgf`) so Latin, kana and kanji names render
 properly. Glyphs are rasterized once through `sceFontGetCharGlyphImage`,
-downsampled with an area/bilinear filter to the compact 2/3 size, and cached
-as 8-bit alpha bitmaps blended into the framebuffer. If libfont or the
+downsampled with an area/bilinear filter to 1/2 size, and cached as 8-bit
+alpha bitmaps blended into the framebuffer. If libfont or the
 firmware font is unavailable, pkgp falls back to its bundled 8×8 ASCII bitmap
 font (with non-ASCII characters shown as `?`).
 
@@ -297,16 +323,20 @@ Each item uses:
 - Temporary ISO: `<device>:/ISO/<title-id>.iso.part`
 - Final ISO: `<device>:/ISO/<title-id>.iso`
 
-Downloads resume automatically when a partial file is present: pkgp sends an
-HTTP `Range: bytes=<offset>-` request and appends when the server replies
-`206 Partial Content`. If a server ignores Range and replies `200`, pkgp starts
+Queued downloads transition from `Wi-Fi` (`Waiting Wi-Fi...` in the top bar)
+to `Download` when `sceNetApctl` reports `GotIp`, then report smoothed speed
+and ETA in the top bar, Queue row and selected footer. Downloads resume
+automatically when a partial file is present: pkgp sends an HTTP `Range:
+bytes=<offset>-` request and appends when the server replies `206 Partial
+Content`. If a server ignores Range and replies `200`, pkgp starts
 the file over from byte zero. Downloaded size is checked against the catalog
 entry. Cancelling from the Queue page stops the manager and current extraction
 and keeps partial/completed packages for a future resume; a corrupt or
 non-resumable extraction error removes the bad partial package. When an item
 finishes, the temporary ISO is renamed atomically into place, the completed
 package is removed, and the library reloads automatically while the UI keeps
-running. Completed rows remain in the queue until launched, removed or cleared.
+running. Completed rows remain in the queue until launched, removed or cleared, and the
+whole queue survives app restarts through `cache/queue.tsv`.
 
 Wi-Fi uses the PSP's saved network connection through `sceNetApctl`. Only
 `http://` NPS links are supported at present. A queue run also creates the
@@ -314,8 +344,8 @@ Wi-Fi uses the PSP's saved network connection through `sceNetApctl`. Only
 
 ### Cached game icons
 
-Icons are tiny 14×14 RGBA thumbnails shown in Library rows, Search previews
-and Queue rows. They are resolved lazily in this order:
+Icons are tiny 14×14 RGBA cached thumbnails rendered at 11×11 in Library rows,
+Search previews and Queue rows. They are resolved lazily in this order:
 
 1. `cache/icons/<ID>.thumb` — canonical on-device cache.
 2. `icons/<ID>.thumb` or `icons/<ID>.png` — user-supplied offline icon pack.
@@ -429,8 +459,9 @@ pkgp falls back to its 8×8 ASCII bitmap font.
 
 Smoke tests with the release build covered:
 
-- Combined local ISO + NPS list, compact 14-row dense layout, headers/counts,
-  selection, sliding highlight, region filters and all sort modes.
+- Combined local ISO + NPS list, compact 17-row dense layout (half-scale fonts
+  and 11×11 icons), headers/counts, selection, sliding highlight, region
+  filters and all sort modes.
 - Search with the native PSP system keyboard (`sceUtilityOsk`): opened via
   Cross, navigated/typed with the firmware OSK, confirmed via its Finish
   action, returned to the filtered Library with a query toast, empty-state
@@ -440,6 +471,16 @@ Smoke tests with the release build covered:
 - UX polish smoke pass: filter chips, action toasts, queue inline progress
   bars, queue highlight slides, search result icons/zebra rows, empty states,
   and contextual footer hints.
+- Queue ergonomics smoke pass: explicit `Wi-Fi` / `Waiting Wi-Fi...` phase,
+  live rate in the top bar and Queue row (`DL 20% 15.4M/s`), ETA in the
+  selected Queue footer (`15.4 MB/s  ETA 4s`), free-space readout (`Free
+  1.4G`), and a 900 MB catalog entry rejected before queueing with
+  `Not enough space: need 1.7G, free 1.4G`.
+- Queue persistence: killed pkgp while a synthetic download was still queued
+  (`PKGPQ1` / status `Q` in `cache/queue.tsv`), relaunched, and it restored the
+  row, showed the queue count, resumed automatically and finished with
+  `queue.tsv` updated to `D` and the ISO present. A later launch restored the
+  completed row from disk.
 - Queue failure reporting with a 404 fixture: warning toast on the Library,
   `1 failed` top-bar status, failed row in Queue with inline error footer,
   `Details` action opening the full Task failed card, retry re-running the

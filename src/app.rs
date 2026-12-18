@@ -34,15 +34,15 @@ const MAX_SCAN_DEPTH: usize = 4;
 /// Refuse to load absurdly large NPS indexes into memory.
 const MAX_INDEX_SIZE: u64 = 4 * 1024 * 1024;
 
-const HEADER_H: usize = 20;
-const BAR_Y: usize = 20;
-const BAR_H: usize = 13;
-const LIST_PANEL_Y: usize = 33;
-const LIST_PANEL_H: usize = 201;
-const LIST_Y: usize = 35;
-const LINE_H: usize = 14;
-const VISIBLE_ROWS: usize = 14;
-const FOOTER_Y: usize = 234;
+const HEADER_H: usize = 18;
+const BAR_Y: usize = 18;
+const BAR_H: usize = 11;
+const LIST_PANEL_Y: usize = 29;
+const LIST_PANEL_H: usize = 207;
+const LIST_Y: usize = 31;
+const LINE_H: usize = 12;
+const VISIBLE_ROWS: usize = 17;
+const FOOTER_Y: usize = 236;
 const MAX_QUEUE: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -221,6 +221,7 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueueStatus {
     Queued,
+    Connecting,
     Downloading,
     Ready,
     Extracting,
@@ -237,6 +238,8 @@ struct QueueItem {
     status: QueueStatus,
     done: u64,
     total: u64,
+    speed_bps: u64,
+    eta_secs: u64,
     error: Option<String>,
 }
 
@@ -244,6 +247,7 @@ impl QueueItem {
     fn status_label(&self) -> &'static str {
         match self.status {
             QueueStatus::Queued => "Queued",
+            QueueStatus::Connecting => "Wi-Fi",
             QueueStatus::Downloading => "Download",
             QueueStatus::Ready => "Ready",
             QueueStatus::Extracting => "Extract",
@@ -261,6 +265,7 @@ struct QueueShared {
     done_generation: u32,
     failure_generation: u32,
     last_failed_id: u32,
+    persist_dirty: bool,
     storage_device: &'static str,
 }
 
@@ -274,6 +279,7 @@ impl QueueShared {
             done_generation: 0,
             failure_generation: 0,
             last_failed_id: 0,
+            persist_dirty: false,
             storage_device: "ms0:",
         }
     }
@@ -353,6 +359,263 @@ fn find_item_index(queue: &QueueShared, id: u32) -> Option<usize> {
     queue.items.iter().position(|item| item.id == id)
 }
 
+fn push_escaped(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn unescape_field(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn mark_queue_dirty(queue: &mut QueueShared) {
+    queue.persist_dirty = true;
+}
+
+/// Writes the queue atomically to `cache/queue.tsv`. Active transfers are
+/// stored as queued so a crash or reboot cleanly resumes them next launch.
+fn save_queue_file(items: &[QueueItem], storage: &str) {
+    let dir = download::cache_dir(storage);
+    if !sysio::mkdir_all(&dir) {
+        return;
+    }
+    let path = download::queue_part_path(storage);
+    let Some(mut file) = File::create(&path) else {
+        return;
+    };
+    let mut data = String::from("PKGPQ1\n");
+    for item in items {
+        let status = match item.status {
+            QueueStatus::Done => 'D',
+            QueueStatus::Failed => 'F',
+            QueueStatus::Ready => 'R',
+            _ => 'Q',
+        };
+        data.push(status);
+        data.push('\t');
+        push_escaped(&mut data, &item.title_id);
+        data.push('\t');
+        push_escaped(&mut data, &item.name);
+        data.push('\t');
+        push_escaped(&mut data, &item.url);
+        data.push('\t');
+        data.push_str(&format!("{}\t{}\t{}\t", item.size, item.done, item.total));
+        if let Some(error) = &item.error {
+            push_escaped(&mut data, error);
+        }
+        data.push('\n');
+    }
+    if !file.write_all(data.as_bytes()) {
+        return;
+    }
+    drop(file);
+    let final_path = download::queue_path(storage);
+    let _ = sysio::remove(&final_path);
+    let _ = sysio::rename(&path, &final_path);
+}
+
+fn flush_queue_save() {
+    with_queue(|q| {
+        if q.persist_dirty {
+            save_queue_file(&q.items, q.storage_device);
+            q.persist_dirty = false;
+        }
+    });
+}
+
+/// Restores the queue saved by the previous session. Returns
+/// `(restored_items, pending_items)`.
+fn restore_queue_from_disk(storage: &'static str) -> (usize, usize) {
+    let path = download::queue_path(storage);
+    if !sysio::exists(&path) {
+        return (0, 0);
+    }
+    let Some(mut file) = File::open(&path) else {
+        return (0, 0);
+    };
+    let mut bytes = Vec::new();
+    if !file.read_to_end(&mut bytes) {
+        return (0, 0);
+    }
+    let text = core::str::from_utf8(&bytes).unwrap_or("");
+    if !text.lines().next().map_or(false, |line| line == "PKGPQ1") {
+        return (0, 0);
+    }
+    let mut restored = 0usize;
+    let mut pending = 0usize;
+    with_queue(|q| {
+        q.storage_device = storage;
+        q.items.clear();
+        q.next_id = 1;
+        for line in text.lines().skip(1) {
+            if q.items.len() >= MAX_QUEUE {
+                break;
+            }
+            let mut fields = line.splitn(8, '\t');
+            let Some(status_field) = fields.next() else {
+                continue;
+            };
+            let (Some(title_raw), Some(name_raw), Some(url_raw)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let (Some(size_raw), Some(done_raw), Some(total_raw)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let error_raw = fields.next().unwrap_or("");
+            let title_id = unescape_field(title_raw);
+            if title_id.is_empty() || q.items.iter().any(|item| item.title_id == title_id) {
+                continue;
+            }
+            let name = unescape_field(name_raw);
+            let url = unescape_field(url_raw);
+            let size = size_raw.parse::<u64>().unwrap_or(0);
+            let done_saved = done_raw.parse::<u64>().unwrap_or(0);
+            let total_saved = total_raw.parse::<u64>().unwrap_or(size);
+            let status_char = status_field.chars().next().unwrap_or('Q');
+            let mut status = match status_char {
+                'D' => QueueStatus::Done,
+                'F' => QueueStatus::Failed,
+                'R' => QueueStatus::Ready,
+                _ => QueueStatus::Queued,
+            };
+            let mut done = done_saved.min(size.max(done_saved));
+            let mut total = if total_saved == 0 { size } else { total_saved };
+            let mut error = if status == QueueStatus::Failed {
+                let message = unescape_field(error_raw);
+                Some(if message.is_empty() {
+                    String::from("Unknown error")
+                } else {
+                    message
+                })
+            } else {
+                None
+            };
+            if matches!(status, QueueStatus::Done | QueueStatus::Ready) {
+                done = size;
+                total = size;
+                error = None;
+            } else if status == QueueStatus::Queued {
+                let part = download::pkg_part_path(storage, &title_id);
+                let existing = if sysio::exists(&part) {
+                    sysio::file_size(&part).unwrap_or(0)
+                } else {
+                    0
+                };
+                if size > 0 && existing >= size {
+                    status = QueueStatus::Ready;
+                    done = size;
+                    total = size;
+                } else {
+                    done = existing;
+                    total = size;
+                }
+            }
+            let id = q.next_id;
+            q.next_id = q.next_id.wrapping_add(1).max(1);
+            q.items.push(QueueItem {
+                id,
+                title_id,
+                name,
+                url,
+                size,
+                status,
+                done,
+                total,
+                speed_bps: 0,
+                eta_secs: 0,
+                error,
+            });
+            restored += 1;
+            if matches!(status, QueueStatus::Queued | QueueStatus::Ready) {
+                pending += 1;
+            }
+        }
+        q.persist_dirty = false;
+        q.running = false;
+    });
+    (restored, pending)
+}
+
+fn queue_need_for_items(
+    items: &[QueueItem],
+    storage: &str,
+    extra: Option<(&str, u64)>,
+    include_failed: bool,
+) -> u64 {
+    let mut need = 0u64;
+    for item in items {
+        if item.status == QueueStatus::Done
+            || (!include_failed && item.status == QueueStatus::Failed)
+        {
+            continue;
+        }
+        let part = download::pkg_part_path(storage, &item.title_id);
+        let existing = if sysio::exists(&part) {
+            sysio::file_size(&part).unwrap_or(0)
+        } else {
+            0
+        };
+        let remaining = item.size.saturating_sub(existing);
+        // Reserve space for the eventual ISO workspace as well as the
+        // remaining PKG bytes; ISO size is only known after extraction.
+        need = need.saturating_add(remaining).saturating_add(item.size);
+    }
+    if let Some((title_id, size)) = extra {
+        let part = download::pkg_part_path(storage, title_id);
+        let existing = if sysio::exists(&part) {
+            sysio::file_size(&part).unwrap_or(0)
+        } else {
+            0
+        };
+        need = need
+            .saturating_add(size.saturating_sub(existing))
+            .saturating_add(size);
+    }
+    need
+}
+
+fn queue_remaining_need(storage: &str, extra: Option<(&str, u64)>) -> u64 {
+    with_queue(|q| queue_need_for_items(&q.items, storage, extra, false))
+}
+
+/// Returns `Some((needed, free))` when the current queue (plus an optional new
+/// item) would not fit on the storage device.
+fn space_preflight(storage: &str, extra: Option<(&str, u64)>) -> Option<(u64, u64)> {
+    let free = sysio::free_space(storage)?;
+    let need = queue_remaining_need(storage, extra);
+    (need > free).then_some((need, free))
+}
+
 fn spawn_queue_manager() -> bool {
     let id = unsafe {
         sys::sceKernelCreateThread(
@@ -377,38 +640,59 @@ fn spawn_queue_manager() -> bool {
     true
 }
 
-fn start_queue_if_idle(storage: &'static str, retry_failed: bool) -> bool {
-    let should_start = with_queue(|q| {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueStart {
+    Started,
+    Running,
+    Empty,
+    NoSpace { need: u64, free: u64 },
+    Failed,
+}
+
+fn start_queue_if_idle(storage: &'static str, retry_failed: bool) -> QueueStart {
+    let result = with_queue(|q| {
         q.storage_device = storage;
         if q.running {
-            return false;
+            return QueueStart::Running;
+        }
+        let has_work = q.items.iter().any(|item| {
+            matches!(item.status, QueueStatus::Queued | QueueStatus::Ready)
+                || (retry_failed && item.status == QueueStatus::Failed)
+        });
+        if !has_work {
+            return QueueStart::Empty;
+        }
+        let need = queue_need_for_items(&q.items, storage, None, retry_failed);
+        if let Some(free) = sysio::free_space(storage) {
+            if need > free {
+                return QueueStart::NoSpace { need, free };
+            }
         }
         if retry_failed {
+            let mut changed = false;
             for item in q.items.iter_mut() {
                 if item.status == QueueStatus::Failed {
                     item.status = QueueStatus::Queued;
                     item.error = None;
                     item.done = 0;
                     item.total = item.size;
+                    item.speed_bps = 0;
+                    item.eta_secs = 0;
+                    changed = true;
                 }
             }
+            if changed {
+                mark_queue_dirty(q);
+            }
         }
-        let has_work = q
-            .items
-            .iter()
-            .any(|item| matches!(item.status, QueueStatus::Queued | QueueStatus::Ready));
-        if has_work {
-            q.running = true;
-            true
-        } else {
-            false
-        }
+        q.running = true;
+        QueueStart::Started
     });
-    if should_start && !spawn_queue_manager() {
+    if result == QueueStart::Started && !spawn_queue_manager() {
         with_queue(|q| q.running = false);
-        return false;
+        return QueueStart::Failed;
     }
-    should_start
+    result
 }
 
 fn push_queue_item(mut item: QueueItem, storage: &'static str) -> bool {
@@ -420,6 +704,7 @@ fn push_queue_item(mut item: QueueItem, storage: &'static str) -> bool {
         item.id = q.next_id;
         q.next_id = q.next_id.wrapping_add(1).max(1);
         q.items.push(item);
+        mark_queue_dirty(q);
         let start = if q.running {
             false
         } else {
@@ -848,6 +1133,46 @@ fn human_size_compact(bytes: u64) -> String {
     }
 }
 
+fn human_rate_compact(bps: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    if bps >= GB {
+        format!("{}.{}G/s", bps / GB, (bps % GB) * 10 / GB)
+    } else if bps >= MB {
+        format!("{}.{}M/s", bps / MB, (bps % MB) * 10 / MB)
+    } else if bps >= KB {
+        format!("{}.{}K/s", bps / KB, (bps % KB) * 10 / KB)
+    } else {
+        format!("{bps}B/s")
+    }
+}
+
+fn human_rate(bps: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    if bps >= GB {
+        format!("{}.{} GB/s", bps / GB, (bps % GB) * 10 / GB)
+    } else if bps >= MB {
+        format!("{}.{} MB/s", bps / MB, (bps % MB) * 10 / MB)
+    } else if bps >= KB {
+        format!("{}.{} KB/s", bps / KB, (bps % KB) * 10 / KB)
+    } else {
+        format!("{bps} B/s")
+    }
+}
+
+fn human_duration(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 fn draw_truncated(
     screen: &Screen,
     x: usize,
@@ -895,8 +1220,8 @@ fn draw_tab(screen: &Screen, x: usize, y: usize, label: &str, active: bool) -> u
             x.saturating_sub(4),
             1,
             width + 8,
-            17,
-            5,
+            15,
+            4,
             ui::rgb(58, 140, 240),
             ui::rgb(26, 78, 172),
         );
@@ -913,7 +1238,7 @@ fn draw_tab(screen: &Screen, x: usize, y: usize, label: &str, active: bool) -> u
     } else {
         screen.text(x, y, label, ui::COLOR_DIM, ui::COLOR_HEADER);
     }
-    x + width + 12
+    x + width + 10
 }
 
 fn queue_status_summary(queue: &[QueueItem], running: bool) -> Option<(String, u32)> {
@@ -922,6 +1247,12 @@ fn queue_status_summary(queue: &[QueueItem], running: bool) -> Option<(String, u
     }
     if running && QUEUE_CANCEL.load(Ordering::Relaxed) {
         return Some((String::from("Cancelling..."), ui::COLOR_WARN));
+    }
+    if queue
+        .iter()
+        .any(|item| item.status == QueueStatus::Connecting)
+    {
+        return Some((String::from("Waiting Wi-Fi..."), ui::COLOR_WARN));
     }
     if let Some(download) = queue
         .iter()
@@ -932,7 +1263,15 @@ fn queue_status_summary(queue: &[QueueItem], running: bool) -> Option<(String, u
         } else {
             0
         };
-        let mut text = format!("DL {}%", pct.min(100));
+        let mut text = if download.speed_bps > 0 {
+            format!(
+                "DL {}% {}",
+                pct.min(100),
+                human_rate_compact(download.speed_bps)
+            )
+        } else {
+            format!("DL {}%", pct.min(100))
+        };
         if let Some(extract) = queue
             .iter()
             .find(|item| item.status == QueueStatus::Extracting)
@@ -985,10 +1324,10 @@ fn draw_header(
     screen.fill_rect_alpha(0, 0, ui::WIDTH, HEADER_H, ui::rgb(3, 10, 24), 172);
     screen.fill_rect_alpha(0, HEADER_H - 1, ui::WIDTH, 1, ui::rgb(112, 178, 245), 95);
 
-    draw_logo(screen, 8, 2);
+    draw_logo(screen, 8, 1);
     screen.text(28, 2, "pkgp", ui::COLOR_TEXT, ui::COLOR_HEADER);
 
-    let mut tx = 74;
+    let mut tx = 58;
     tx = draw_tab(screen, tx, 2, "Library", page == Page::Library);
     tx = draw_tab(screen, tx, 2, "Search", page == Page::Search);
     let queue_label = if !queue.is_empty() {
@@ -1015,12 +1354,12 @@ fn draw_header(
         ui::COLOR_TEXT
     };
     let count_w = screen.text_width(&count);
-    let count_pill_w = count_w + 20;
+    let count_pill_w = count_w + 18;
     let count_pill_x = ui::WIDTH.saturating_sub(8).saturating_sub(count_pill_w);
     let mut draw_counts = true;
 
     if let Some((status, status_color)) = queue_status_summary(queue, queue_running) {
-        let full_w = screen.text_width(&status) + 15;
+        let full_w = screen.text_width(&status) + 14;
         let available_with_counts = count_pill_x.saturating_sub(tabs_end + 8);
         let (status_w, status_x) = if full_w <= available_with_counts {
             (full_w, count_pill_x.saturating_sub(6 + full_w))
@@ -1031,18 +1370,18 @@ fn draw_header(
             (status_w, ui::WIDTH.saturating_sub(8 + status_w))
         };
         if status_w >= 24 {
-            screen.fill_rounded_rect_alpha(status_x, 2, status_w, 16, 8, ui::rgb(20, 44, 80), 210);
+            screen.fill_rounded_rect_alpha(status_x, 2, status_w, 14, 7, ui::rgb(20, 44, 80), 210);
             screen.fill_rounded_rect_alpha(
                 status_x + 1,
                 3,
                 status_w - 2,
-                14,
-                7,
+                12,
+                6,
                 ui::rgb(4, 12, 26),
                 210,
             );
             let pulse = ui::pulse_color(status_color, ui::rgb(236, 248, 255), anim_frame);
-            screen.fill_circle(status_x as i32 + 6, 10, 2, pulse);
+            screen.fill_circle(status_x as i32 + 6, 9, 2, pulse);
             draw_truncated(
                 screen,
                 status_x + 11,
@@ -1060,8 +1399,8 @@ fn draw_header(
             count_pill_x,
             2,
             count_pill_w,
-            16,
-            8,
+            14,
+            7,
             ui::rgb(20, 44, 80),
             210,
         );
@@ -1069,14 +1408,14 @@ fn draw_header(
             count_pill_x + 1,
             3,
             count_pill_w - 2,
-            14,
-            7,
+            12,
+            6,
             ui::rgb(4, 12, 26),
             210,
         );
         screen.fill_circle(
-            count_pill_x as i32 + 8,
-            10,
+            count_pill_x as i32 + 7,
+            9,
             2,
             if library.index_error.is_some() {
                 ui::COLOR_WARN
@@ -1084,7 +1423,7 @@ fn draw_header(
                 ui::COLOR_ACCENT
             },
         );
-        screen.text(count_pill_x + 13, 2, &count, count_color, ui::COLOR_HEADER);
+        screen.text(count_pill_x + 12, 2, &count, count_color, ui::COLOR_HEADER);
     }
 }
 
@@ -1098,17 +1437,18 @@ fn draw_filter_chip(
 ) -> usize {
     let label_w = screen.text_width(label);
     let value_w = screen.text_width(value);
-    let width = 11 + label_w + 4 + value_w + 6;
-    screen.fill_rounded_rect_alpha(x, y, width, 12, 4, ui::rgb(16, 36, 68), 170);
+    let width = 9 + label_w + 3 + value_w + 5;
+    screen.fill_rounded_rect_alpha(x, y, width, 10, 3, ui::rgb(16, 36, 68), 170);
     screen.fill_rect_alpha(x + 1, y + 2, width - 2, 1, ui::rgb(255, 255, 255), 12);
-    screen.text(x + 6, y, label, ui::COLOR_DIM, ui::COLOR_BG);
-    screen.text(x + 6 + label_w + 4, y, value, value_color, ui::COLOR_BG);
+    screen.text(x + 5, y, label, ui::COLOR_DIM, ui::COLOR_BG);
+    screen.text(x + 5 + label_w + 3, y, value, value_color, ui::COLOR_BG);
     x + width
 }
 
 fn draw_filter_bar(
     screen: &Screen,
     page: Page,
+    storage: &str,
     query: &str,
     region_filter: Option<Region>,
     sort: SortOrder,
@@ -1133,6 +1473,7 @@ fn draw_filter_bar(
                     matches!(
                         item.status,
                         QueueStatus::Queued
+                            | QueueStatus::Connecting
                             | QueueStatus::Ready
                             | QueueStatus::Downloading
                             | QueueStatus::Extracting
@@ -1146,7 +1487,10 @@ fn draw_filter_bar(
             x = draw_filter_chip(screen, x, y, "Queue", &queue_count, ui::COLOR_ACCENT) + 5;
             x = draw_filter_chip(screen, x, y, "Done", &done_count, ui::COLOR_LOCAL) + 5;
             let _ = draw_filter_chip(screen, x, y, "Failed", &failed_count, ui::COLOR_WARN);
-            let right = format!("{pending} pending");
+            let mut right = format!("{pending} pending");
+            if let Some(free) = sysio::free_space(storage) {
+                right.push_str(&format!("  Free {}", human_size_compact(free)));
+            }
             let right_w = screen.text_width(&right);
             screen.text(
                 ui::WIDTH.saturating_sub(12 + right_w),
@@ -1213,7 +1557,7 @@ fn draw_footer_bg(screen: &Screen) {
     screen.fill_rect_alpha(0, FOOTER_Y, ui::WIDTH, 1, ui::rgb(104, 170, 240), 95);
 }
 
-const DETAIL_Y: usize = 236;
+const DETAIL_Y: usize = 238;
 const CONTROLS_Y: usize = 251;
 
 struct Toast {
@@ -1238,12 +1582,12 @@ fn draw_toast_line(screen: &Screen, toast: &Toast) {
         10,
         DETAIL_Y - 1,
         pill_w,
-        15,
-        5,
+        13,
+        4,
         ui::rgb(26, 62, 118),
         ui::rgb(13, 32, 68),
     );
-    screen.fill_circle(16, DETAIL_Y as i32 + 6, 2, toast.color);
+    screen.fill_circle(16, DETAIL_Y as i32 + 5, 2, toast.color);
     draw_truncated(
         screen,
         22,
@@ -1262,45 +1606,45 @@ fn draw_centered(screen: &Screen, y: usize, text: &str, fg: u32, max_width: usiz
 }
 
 fn draw_empty_state(screen: &Screen, title: &str, detail1: &str, detail2: &str, accent: u32) {
-    let tile_x = ui::WIDTH / 2 - 18;
-    let tile_y = 58;
-    screen.fill_rounded_rect_alpha(tile_x - 2, tile_y - 2, 40, 40, 10, accent, 24);
+    let tile_x = ui::WIDTH / 2 - 15;
+    let tile_y = 66;
+    screen.fill_rounded_rect_alpha(tile_x - 2, tile_y - 2, 34, 34, 9, accent, 24);
     screen.fill_rounded_rect_gradient(
         tile_x,
         tile_y,
-        36,
-        36,
-        9,
+        30,
+        30,
+        8,
         ui::rgb(52, 126, 224),
         ui::rgb(22, 56, 116),
     );
     screen.fill_circle(
-        tile_x as i32 + 18,
-        tile_y as i32 + 18,
-        10,
+        tile_x as i32 + 15,
+        tile_y as i32 + 15,
+        8,
         ui::rgb(226, 244, 255),
     );
     screen.fill_circle(
-        tile_x as i32 + 18,
-        tile_y as i32 + 18,
-        6,
+        tile_x as i32 + 15,
+        tile_y as i32 + 15,
+        5,
         ui::rgb(28, 76, 150),
     );
     screen.fill_circle(
-        tile_x as i32 + 18,
-        tile_y as i32 + 18,
+        tile_x as i32 + 15,
+        tile_y as i32 + 15,
         2,
         ui::rgb(226, 244, 255),
     );
     screen.fill_circle(
-        tile_x as i32 + 12,
-        tile_y as i32 + 12,
+        tile_x as i32 + 10,
+        tile_y as i32 + 10,
         1,
         ui::rgb(255, 255, 255),
     );
     draw_centered(
         screen,
-        108,
+        110,
         title,
         ui::COLOR_TEXT,
         ui::WIDTH - 60,
@@ -1308,7 +1652,7 @@ fn draw_empty_state(screen: &Screen, title: &str, detail1: &str, detail2: &str, 
     );
     draw_centered(
         screen,
-        134,
+        130,
         detail1,
         ui::COLOR_DIM,
         ui::WIDTH - 54,
@@ -1317,7 +1661,7 @@ fn draw_empty_state(screen: &Screen, title: &str, detail1: &str, detail2: &str, 
     if !detail2.is_empty() {
         draw_centered(
             screen,
-            154,
+            145,
             detail2,
             ui::COLOR_DIM,
             ui::WIDTH - 54,
@@ -1339,7 +1683,7 @@ fn circle_pressed() -> bool {
 fn draw_setup_header(screen: &Screen) {
     screen.fill_rect_alpha(0, 0, ui::WIDTH, HEADER_H, ui::rgb(3, 10, 24), 180);
     screen.fill_rect_alpha(0, HEADER_H - 1, ui::WIDTH, 1, ui::rgb(112, 178, 245), 95);
-    draw_logo(screen, 8, 2);
+    draw_logo(screen, 8, 1);
     screen.text(28, 2, "pkgp", ui::COLOR_TEXT, ui::COLOR_HEADER);
     let label = "FIRST BOOT SETUP";
     let width = screen.text_width(label);
@@ -1357,16 +1701,16 @@ fn draw_catalog_progress(screen: &Screen, phase: &str, bytes: u64, frame: u32) {
     screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 8, 18), 72);
     draw_setup_header(screen);
 
-    let px = 54;
-    let py = 62;
-    let pw = 372;
-    screen.fill_rounded_rect_alpha(px, py, pw, 134, 11, ui::rgb(6, 15, 32), 218);
-    screen.fill_rounded_rect(px + 16, py + 16, 3, 18, 1, ui::COLOR_ACCENT);
-    screen.text(px + 26, py + 14, phase, ui::COLOR_ACCENT, ui::COLOR_BG);
+    let px = 64;
+    let py = 70;
+    let pw = 352;
+    screen.fill_rounded_rect_alpha(px, py, pw, 116, 9, ui::rgb(6, 15, 32), 218);
+    screen.fill_rounded_rect(px + 16, py + 14, 3, 14, 1, ui::COLOR_ACCENT);
+    screen.text(px + 26, py + 12, phase, ui::COLOR_ACCENT, ui::COLOR_BG);
     draw_truncated(
         screen,
         px + 16,
-        py + 42,
+        py + 36,
         "NoPayStation PSP_GAMES.tsv",
         pw - 32,
         ui::COLOR_TEXT,
@@ -1375,7 +1719,7 @@ fn draw_catalog_progress(screen: &Screen, phase: &str, bytes: u64, frame: u32) {
     draw_truncated(
         screen,
         px + 16,
-        py + 64,
+        py + 54,
         "Fetched automatically on first launch.",
         pw - 32,
         ui::COLOR_DIM,
@@ -1386,11 +1730,11 @@ fn draw_catalog_progress(screen: &Screen, phase: &str, bytes: u64, frame: u32) {
     } else {
         format!("{} received", human_size_compact(bytes))
     };
-    screen.text(px + 16, py + 84, &status, ui::COLOR_DIM, ui::COLOR_BG);
+    screen.text(px + 16, py + 70, &status, ui::COLOR_DIM, ui::COLOR_BG);
     let bar_x = px + 16;
-    let bar_y = py + 106;
+    let bar_y = py + 90;
     let bar_w = pw - 32;
-    let bar_h = 12;
+    let bar_h = 8;
     screen.fill_rounded_rect_alpha(bar_x, bar_y, bar_w, bar_h, 6, ui::rgb(5, 12, 26), 225);
     let segment = 76usize.min(bar_w);
     let travel = bar_w.saturating_sub(segment);
@@ -1413,7 +1757,7 @@ fn draw_catalog_progress(screen: &Screen, phase: &str, bytes: u64, frame: u32) {
     let hint_w = screen.button_hint_width(label);
     screen.button_hint(
         (ui::WIDTH.saturating_sub(hint_w)) / 2,
-        212,
+        218,
         ui::ButtonIcon::Circle,
         label,
         ui::COLOR_TEXT,
@@ -1425,14 +1769,14 @@ fn draw_catalog_error(screen: &Screen, message: &str, frame: u32) {
     screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(20, 4, 10), 120);
     draw_setup_header(screen);
 
-    let px = 54;
-    let py = 52;
-    let pw = 372;
-    screen.fill_rounded_rect_alpha(px, py, pw, 154, 11, ui::rgb(34, 9, 18), 225);
-    screen.fill_rounded_rect(px + 16, py + 14, 3, 18, 1, ui::COLOR_WARN);
+    let px = 64;
+    let py = 58;
+    let pw = 352;
+    screen.fill_rounded_rect_alpha(px, py, pw, 144, 9, ui::rgb(34, 9, 18), 225);
+    screen.fill_rounded_rect(px + 16, py + 14, 3, 14, 1, ui::COLOR_WARN);
     screen.text(
         px + 26,
-        py + 14,
+        py + 12,
         "Could not fetch game list",
         ui::COLOR_WARN,
         ui::COLOR_ERROR_BG,
@@ -1440,7 +1784,7 @@ fn draw_catalog_error(screen: &Screen, message: &str, frame: u32) {
     draw_truncated(
         screen,
         px + 16,
-        py + 44,
+        py + 36,
         message,
         pw - 32,
         ui::COLOR_TEXT,
@@ -1449,7 +1793,7 @@ fn draw_catalog_error(screen: &Screen, message: &str, frame: u32) {
     draw_truncated(
         screen,
         px + 16,
-        py + 72,
+        py + 58,
         "Connect to Wi-Fi in PSP Network Settings,",
         pw - 32,
         ui::COLOR_DIM,
@@ -1458,7 +1802,7 @@ fn draw_catalog_error(screen: &Screen, message: &str, frame: u32) {
     draw_truncated(
         screen,
         px + 16,
-        py + 94,
+        py + 74,
         "then retry. Local ISOs still work.",
         pw - 32,
         ui::COLOR_DIM,
@@ -1466,7 +1810,7 @@ fn draw_catalog_error(screen: &Screen, message: &str, frame: u32) {
     );
     screen.text(
         px + 16,
-        py + 122,
+        py + 98,
         "You can fetch it later with Triangle.",
         ui::COLOR_DIM,
         ui::COLOR_ERROR_BG,
@@ -1477,8 +1821,8 @@ fn draw_catalog_error(screen: &Screen, message: &str, frame: u32) {
     let skip_w = screen.button_hint_width("Skip");
     let total = retry_w + gap + skip_w;
     let mut x = ui::WIDTH.saturating_sub(total) / 2;
-    x = screen.button_hint(x, 220, ui::ButtonIcon::Cross, "Retry", ui::COLOR_TEXT) + gap;
-    let _ = screen.button_hint(x, 220, ui::ButtonIcon::Circle, "Skip", ui::COLOR_TEXT);
+    x = screen.button_hint(x, 222, ui::ButtonIcon::Cross, "Retry", ui::COLOR_TEXT) + gap;
+    let _ = screen.button_hint(x, 222, ui::ButtonIcon::Circle, "Skip", ui::COLOR_TEXT);
 }
 
 fn fetch_catalog(screen: &Screen, device: &'static str) -> CatalogFetch {
@@ -1492,7 +1836,7 @@ fn fetch_catalog(screen: &Screen, device: &'static str) -> CatalogFetch {
 
     draw_catalog_progress(screen, "Preparing network...", 0, 0);
     screen.present();
-    let mut client = match HttpClient::new() {
+    let client = match HttpClient::new() {
         Ok(client) => client,
         Err(err) => return CatalogFetch::Failed(format!("{err}")),
     };
@@ -1547,6 +1891,7 @@ fn fetch_catalog(screen: &Screen, device: &'static str) -> CatalogFetch {
         0,
         &mut on_progress,
         &mut should_cancel,
+        &mut |_| {},
     );
     drop(client);
 
@@ -1653,15 +1998,14 @@ fn status_removable(status: QueueStatus) -> bool {
 }
 
 fn draw_icon_slot(screen: &Screen, x: usize, y: usize, thumb: Option<&Thumb>, tint: u32) {
-    let slot_y = y.saturating_sub(1);
-    screen.fill_rounded_rect_alpha(x, slot_y, 14, 14, 3, ui::rgb(30, 60, 104), 190);
-    screen.fill_rounded_rect(x + 1, slot_y + 1, 12, 12, 2, ui::rgb(9, 21, 43));
+    screen.fill_rounded_rect_alpha(x, y, 11, 11, 3, ui::rgb(30, 60, 104), 190);
+    screen.fill_rounded_rect(x + 1, y + 1, 9, 9, 2, ui::rgb(9, 21, 43));
     if let Some(pixels) = thumb {
-        screen.draw_thumbnail(x, slot_y, pixels);
+        screen.draw_thumbnail(x, y, pixels);
     } else {
         let top = ui::lerp_color(ui::rgb(42, 86, 148), tint, 105, 255);
-        screen.fill_rounded_rect_gradient(x + 3, slot_y + 3, 8, 8, 2, top, ui::rgb(20, 42, 80));
-        screen.fill_circle(x as i32 + 7, slot_y as i32 + 7, 1, ui::rgb(214, 238, 255));
+        screen.fill_rounded_rect_gradient(x + 2, y + 2, 7, 7, 2, top, ui::rgb(20, 42, 80));
+        screen.fill_circle(x as i32 + 5, y as i32 + 5, 1, ui::rgb(214, 238, 255));
     }
 }
 
@@ -1693,6 +2037,7 @@ fn draw_library(
     draw_filter_bar(
         screen,
         Page::Library,
+        library.storage_device,
         query,
         region_filter,
         sort,
@@ -1759,7 +2104,7 @@ fn draw_library(
             let row = pos - scroll;
             if row % 2 == 1 {
                 let y = LIST_Y + row * LINE_H;
-                screen.fill_rect_alpha(10, y - 1, 450, 13, ui::rgb(255, 255, 255), 6);
+                screen.fill_rect_alpha(10, y, 450, LINE_H, ui::rgb(255, 255, 255), 6);
             }
         }
 
@@ -1770,18 +2115,18 @@ fn draw_library(
             8,
             card_y,
             456,
-            14,
+            13,
             4,
             ui::rgb(55, 136, 236),
             ui::rgb(28, 82, 176),
         );
         let sheen = 18 + ((anim_frame as usize * 2) % 420);
-        screen.fill_rect_alpha(sheen, card_y + 1, 30, 12, ui::rgb(255, 255, 255), 15);
+        screen.fill_rect_alpha(sheen, card_y + 1, 30, 10, ui::rgb(255, 255, 255), 15);
         screen.fill_rounded_rect(
             11,
             card_y + 2,
             2,
-            10,
+            9,
             1,
             ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 246, 255), anim_frame),
         );
@@ -1811,9 +2156,9 @@ fn draw_library(
                 (ui::rgb(24, 48, 100), ui::COLOR_NPS)
             };
             if is_selected {
-                screen.fill_rounded_rect_alpha(15, y, 24, 12, 3, badge_bg, 200);
+                screen.fill_rounded_rect_alpha(15, y, 24, 11, 3, badge_bg, 200);
             } else {
-                screen.fill_rounded_rect(15, y, 24, 12, 3, badge_bg);
+                screen.fill_rounded_rect(15, y, 24, 11, 3, badge_bg);
             }
             let code = game.region.code();
             let code_w = screen.text_width(code);
@@ -1853,11 +2198,11 @@ fn draw_library(
             );
             if is_queued {
                 let color = ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 248, 255), anim_frame);
-                screen.fill_rounded_rect(51, y + 6, 6, 6, 2, ui::rgb(6, 16, 34));
-                screen.fill_rounded_rect(52, y + 7, 4, 4, 1, color);
+                screen.fill_rounded_rect(49, y + 5, 5, 5, 2, ui::rgb(6, 16, 34));
+                screen.fill_rounded_rect(50, y + 6, 3, 3, 1, color);
             }
 
-            let title_x = 60;
+            let title_x = 57;
             let size = human_size(game.size);
             let right = if installed { "INSTALLED" } else { &size };
             let right_color = if installed {
@@ -1886,8 +2231,8 @@ fn draw_library(
 
         if visible.len() > VISIBLE_ROWS {
             let track_x = 469;
-            let track_y = 37;
-            let track_h = 193;
+            let track_y = LIST_Y + 2;
+            let track_h = VISIBLE_ROWS * LINE_H - 6;
             screen.fill_rounded_rect_alpha(
                 track_x,
                 track_y,
@@ -1898,7 +2243,7 @@ fn draw_library(
                 22,
             );
             let thumb_h = ((track_h * VISIBLE_ROWS) / visible.len())
-                .max(14)
+                .max(10)
                 .min(track_h);
             let max_scroll = visible.len() - VISIBLE_ROWS;
             let thumb_y = track_y + (track_h - thumb_h) * scroll / max_scroll;
@@ -2019,10 +2364,10 @@ fn draw_library(
     }
 }
 
-const SEARCH_PANEL_Y: usize = 47;
-const SEARCH_PANEL_H: usize = 187;
-const SEARCH_LIST_Y: usize = 50;
-const SEARCH_ROWS: usize = 13;
+const SEARCH_PANEL_Y: usize = 43;
+const SEARCH_PANEL_H: usize = 191;
+const SEARCH_LIST_Y: usize = 45;
+const SEARCH_ROWS: usize = 15;
 
 fn draw_magnifier(screen: &Screen, cx: i32, cy: i32, color: u32, bg: u32) {
     screen.fill_circle(cx, cy, 3, color);
@@ -2053,11 +2398,11 @@ fn draw_search(
     );
 
     // Prominent search field card; Cross opens the native PSP OSK dialog.
-    screen.fill_rounded_rect_alpha(10, 21, 460, 24, 8, ui::rgb(34, 74, 134), 190);
-    screen.fill_rounded_rect_alpha(11, 22, 458, 22, 7, ui::rgb(4, 12, 26), 218);
-    screen.fill_rounded_rect_alpha(12, 23, 456, 3, 2, ui::rgb(255, 255, 255), 10);
+    screen.fill_rounded_rect_alpha(10, 20, 460, 20, 7, ui::rgb(34, 74, 134), 190);
+    screen.fill_rounded_rect_alpha(11, 21, 458, 18, 6, ui::rgb(4, 12, 26), 218);
+    screen.fill_rounded_rect_alpha(12, 22, 456, 2, 1, ui::rgb(255, 255, 255), 10);
     let focus = ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(220, 246, 255), anim_frame);
-    draw_magnifier(screen, 21, 33, focus, ui::rgb(4, 12, 26));
+    draw_magnifier(screen, 21, 30, focus, ui::rgb(4, 12, 26));
     let x = 31;
     let matches = if visible.len() == 1 {
         String::from("1 match")
@@ -2068,7 +2413,7 @@ fn draw_search(
     let matches_x = ui::WIDTH.saturating_sub(20 + matches_w);
     screen.text(
         matches_x,
-        26,
+        25,
         &matches,
         if query.is_empty() {
             ui::COLOR_DIM
@@ -2082,7 +2427,7 @@ fn draw_search(
         draw_truncated(
             screen,
             x,
-            26,
+            25,
             "Press Cross to search games...",
             max_query,
             ui::COLOR_DIM,
@@ -2092,7 +2437,7 @@ fn draw_search(
         draw_truncated(
             screen,
             x,
-            26,
+            25,
             query,
             max_query,
             ui::COLOR_TEXT,
@@ -2148,7 +2493,7 @@ fn draw_search(
         for row in 0..rows {
             let y = SEARCH_LIST_Y + row * LINE_H;
             if row % 2 == 1 {
-                screen.fill_rect_alpha(8, y - 1, 456, 13, ui::rgb(255, 255, 255), 6);
+                screen.fill_rect_alpha(8, y, 456, LINE_H, ui::rgb(255, 255, 255), 6);
             }
         }
         for (row, &index) in visible.iter().take(rows).enumerate() {
@@ -2160,7 +2505,7 @@ fn draw_search(
             } else {
                 (ui::rgb(24, 48, 100), ui::COLOR_NPS)
             };
-            screen.fill_rounded_rect(15, y, 24, 12, 3, badge_bg);
+            screen.fill_rounded_rect(15, y, 24, 11, 3, badge_bg);
             let code = game.region.code();
             let code_w = screen.text_width(code);
             screen.text(
@@ -2201,10 +2546,10 @@ fn draw_search(
             let right_x = ui::WIDTH.saturating_sub(16 + right_w);
             draw_truncated(
                 screen,
-                60,
+                57,
                 y,
                 library.text(game.name),
-                right_x.saturating_sub(66),
+                right_x.saturating_sub(63),
                 ui::COLOR_TEXT,
                 ui::COLOR_PANEL,
             );
@@ -2274,6 +2619,7 @@ fn draw_search(
 fn queue_badge_colors(status: QueueStatus) -> (u32, u32) {
     match status {
         QueueStatus::Queued => (ui::rgb(24, 48, 100), ui::COLOR_NPS),
+        QueueStatus::Connecting => (ui::rgb(48, 58, 88), ui::COLOR_WARN),
         QueueStatus::Downloading => (ui::rgb(22, 64, 120), ui::COLOR_ACCENT),
         QueueStatus::Ready => (ui::rgb(18, 72, 74), ui::COLOR_LOCAL),
         QueueStatus::Extracting => (ui::rgb(58, 40, 108), ui::rgb(190, 175, 255)),
@@ -2303,7 +2649,16 @@ fn draw_queue(
         queue_running,
         anim_frame,
     );
-    draw_filter_bar(screen, Page::Queue, "", None, SortOrder::NameAsc, 0, queue);
+    draw_filter_bar(
+        screen,
+        Page::Queue,
+        library.storage_device,
+        "",
+        None,
+        SortOrder::NameAsc,
+        0,
+        queue,
+    );
     screen.fill_rounded_rect_alpha(
         4,
         LIST_PANEL_Y,
@@ -2328,7 +2683,7 @@ fn draw_queue(
             let row = pos - scroll;
             if row % 2 == 1 {
                 let y = LIST_Y + row * LINE_H;
-                screen.fill_rect_alpha(10, y - 1, 450, 13, ui::rgb(255, 255, 255), 6);
+                screen.fill_rect_alpha(10, y, 450, LINE_H, ui::rgb(255, 255, 255), 6);
             }
         }
         if selected < queue.len() {
@@ -2339,18 +2694,18 @@ fn draw_queue(
                 8,
                 card_y,
                 456,
-                14,
+                13,
                 4,
                 ui::rgb(55, 136, 236),
                 ui::rgb(28, 82, 176),
             );
             let sheen = 18 + ((anim_frame as usize * 2) % 420);
-            screen.fill_rect_alpha(sheen, card_y + 1, 30, 12, ui::rgb(255, 255, 255), 15);
+            screen.fill_rect_alpha(sheen, card_y + 1, 30, 10, ui::rgb(255, 255, 255), 15);
             screen.fill_rounded_rect(
                 11,
                 card_y + 2,
                 2,
-                10,
+                9,
                 1,
                 ui::pulse_color(ui::COLOR_ACCENT, ui::rgb(210, 246, 255), anim_frame),
             );
@@ -2367,13 +2722,13 @@ fn draw_queue(
                 ui::COLOR_TEXT
             };
             let (badge_bg, badge_fg) = queue_badge_colors(item.status);
-            const QUEUE_BADGE_W: usize = 72;
+            const QUEUE_BADGE_W: usize = 48;
             if is_selected {
                 screen.fill_rounded_rect_alpha(
                     14,
                     y,
                     QUEUE_BADGE_W,
-                    12,
+                    11,
                     3,
                     ui::rgb(255, 255, 255),
                     195,
@@ -2388,7 +2743,7 @@ fn draw_queue(
                     row_bg,
                 );
             } else {
-                screen.fill_rounded_rect(14, y, QUEUE_BADGE_W, 12, 3, badge_bg);
+                screen.fill_rounded_rect(14, y, QUEUE_BADGE_W, 11, 3, badge_bg);
                 let label = item.status_label();
                 let lw = screen.text_width(label);
                 screen.text(
@@ -2404,7 +2759,7 @@ fn draw_queue(
                 icons.get_or_request(&item.title_id, library.storage_device, None, !queue_running);
             draw_icon_slot(
                 screen,
-                90,
+                66,
                 y,
                 icon,
                 if item.status == QueueStatus::Done {
@@ -2415,10 +2770,18 @@ fn draw_queue(
             );
 
             let (right, right_color) = match item.status {
+                QueueStatus::Connecting => (String::from("waiting"), ui::COLOR_WARN),
                 QueueStatus::Downloading => {
                     if item.total > 0 {
                         let pct = item.done.saturating_mul(100) / item.total;
-                        (format!("{}%", pct.min(100)), ui::COLOR_ACCENT)
+                        if item.speed_bps > 0 {
+                            (
+                                format!("{}% {}", pct.min(100), human_rate_compact(item.speed_bps)),
+                                ui::COLOR_ACCENT,
+                            )
+                        } else {
+                            (format!("{}%", pct.min(100)), ui::COLOR_ACCENT)
+                        }
                     } else {
                         (human_size(item.size), ui::COLOR_ACCENT)
                     }
@@ -2436,7 +2799,7 @@ fn draw_queue(
             };
             let right_w = screen.text_width(&right);
             let right_x = ui::WIDTH.saturating_sub(16 + right_w);
-            let title_x = 108;
+            let title_x = 81;
             draw_truncated(
                 screen,
                 title_x,
@@ -2459,7 +2822,7 @@ fn draw_queue(
                 QueueStatus::Downloading | QueueStatus::Extracting
             ) {
                 let track_x = 14;
-                let track_y = y + 12;
+                let track_y = y + 11;
                 let track_w = 448;
                 screen.fill_rect_alpha(track_x, track_y, track_w, 1, ui::rgb(5, 13, 28), 225);
                 if item.status == QueueStatus::Downloading {
@@ -2483,8 +2846,8 @@ fn draw_queue(
 
         if queue.len() > VISIBLE_ROWS {
             let track_x = 469;
-            let track_y = 37;
-            let track_h = 193;
+            let track_y = LIST_Y + 2;
+            let track_h = VISIBLE_ROWS * LINE_H - 6;
             screen.fill_rounded_rect_alpha(
                 track_x,
                 track_y,
@@ -2495,7 +2858,7 @@ fn draw_queue(
                 22,
             );
             let thumb_h = ((track_h * VISIBLE_ROWS) / queue.len())
-                .max(14)
+                .max(10)
                 .min(track_h);
             let max_scroll = queue.len() - VISIBLE_ROWS;
             let thumb_y = track_y + (track_h - thumb_h) * scroll / max_scroll;
@@ -2527,15 +2890,45 @@ fn draw_queue(
                 ui::COLOR_FOOTER,
             );
         } else {
+            let (stats, stats_color) = match item.status {
+                QueueStatus::Downloading if item.speed_bps > 0 => (
+                    if item.eta_secs > 0 {
+                        format!(
+                            "{}  ETA {}",
+                            human_rate(item.speed_bps),
+                            human_duration(item.eta_secs)
+                        )
+                    } else {
+                        human_rate(item.speed_bps)
+                    },
+                    ui::COLOR_ACCENT,
+                ),
+                QueueStatus::Connecting => (String::from("Waiting for Wi-Fi..."), ui::COLOR_WARN),
+                _ => (String::new(), ui::COLOR_DIM),
+            };
+            let stats_w = if stats.is_empty() {
+                0
+            } else {
+                screen.text_width(&stats)
+            };
+            let stats_x = ui::WIDTH.saturating_sub(12 + stats_w);
+            let name_max = if stats_w > 0 {
+                stats_x.saturating_sub(6 + x)
+            } else {
+                ui::WIDTH.saturating_sub(10 + x)
+            };
             draw_truncated(
                 screen,
                 x,
                 DETAIL_Y,
                 &item.name,
-                ui::WIDTH.saturating_sub(10 + x),
+                name_max,
                 ui::COLOR_DIM,
                 ui::COLOR_FOOTER,
             );
+            if !stats.is_empty() {
+                screen.text(stats_x, DETAIL_Y, &stats, stats_color, ui::COLOR_FOOTER);
+            }
         }
     } else {
         screen.text(
@@ -2614,14 +3007,14 @@ fn draw_launching_common(screen: &Screen, name: &str, path: &str) {
     screen.draw_background(0, 0);
     screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 6, 14), 55);
 
-    let px = 70;
-    let py = 82;
-    let pw = 340;
-    screen.fill_rounded_rect_alpha(px, py, pw, 106, 11, ui::rgb(6, 15, 32), 210);
-    screen.fill_rounded_rect(px + 16, py + 14, 3, 18, 1, ui::COLOR_ACCENT);
+    let px = 80;
+    let py = 88;
+    let pw = 320;
+    screen.fill_rounded_rect_alpha(px, py, pw, 96, 9, ui::rgb(6, 15, 32), 210);
+    screen.fill_rounded_rect(px + 16, py + 14, 3, 14, 1, ui::COLOR_ACCENT);
     screen.text(
         px + 26,
-        py + 14,
+        py + 12,
         "Launching...",
         ui::COLOR_ACCENT,
         ui::COLOR_BG,
@@ -2629,7 +3022,7 @@ fn draw_launching_common(screen: &Screen, name: &str, path: &str) {
     draw_truncated(
         screen,
         px + 16,
-        py + 42,
+        py + 34,
         name,
         pw - 32,
         ui::COLOR_TEXT,
@@ -2638,7 +3031,7 @@ fn draw_launching_common(screen: &Screen, name: &str, path: &str) {
     draw_truncated(
         screen,
         px + 16,
-        py + 64,
+        py + 52,
         path,
         pw - 32,
         ui::COLOR_DIM,
@@ -2646,9 +3039,9 @@ fn draw_launching_common(screen: &Screen, name: &str, path: &str) {
     );
     screen.fill_rounded_rect_gradient(
         px + 16,
-        py + 90,
+        py + 76,
         pw - 32,
-        4,
+        3,
         2,
         ui::rgb(70, 170, 255),
         ui::rgb(124, 232, 214),
@@ -2662,14 +3055,14 @@ fn draw_launching_local(screen: &Screen, name: &str, path: &str) {
 fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i32) {
     screen.draw_background(0, 0);
     screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(26, 4, 12), 145);
-    let px = 54;
-    let py = 38;
-    let pw = 372;
-    screen.fill_rounded_rect_alpha(px, py, pw, 188, 11, ui::rgb(34, 9, 18), 220);
-    screen.fill_rounded_rect(px + 16, py + 14, 3, 18, 1, ui::COLOR_WARN);
+    let px = 64;
+    let py = 54;
+    let pw = 352;
+    screen.fill_rounded_rect_alpha(px, py, pw, 154, 9, ui::rgb(34, 9, 18), 220);
+    screen.fill_rounded_rect(px + 16, py + 14, 3, 14, 1, ui::COLOR_WARN);
     screen.text(
         px + 26,
-        py + 14,
+        py + 12,
         "Launch failed",
         ui::COLOR_WARN,
         ui::COLOR_ERROR_BG,
@@ -2677,7 +3070,7 @@ fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i
     let message = format!("Error code 0x{:08X}", code as u32);
     screen.text(
         px + 16,
-        py + 44,
+        py + 36,
         &message,
         ui::COLOR_TEXT,
         ui::COLOR_ERROR_BG,
@@ -2686,7 +3079,7 @@ fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i
         draw_truncated(
             screen,
             px + 16,
-            py + 68,
+            py + 56,
             library.text(game.name),
             pw - 32,
             ui::COLOR_TEXT,
@@ -2695,7 +3088,7 @@ fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i
         draw_truncated(
             screen,
             px + 16,
-            py + 91,
+            py + 73,
             library.text(game.path),
             pw - 32,
             ui::COLOR_DIM,
@@ -2704,7 +3097,7 @@ fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i
     }
     screen.text(
         px + 16,
-        py + 116,
+        py + 94,
         "ARK-4 required (SystemCtrlForUser)",
         ui::COLOR_DIM,
         ui::COLOR_ERROR_BG,
@@ -2712,7 +3105,7 @@ fn draw_failure(screen: &Screen, library: &Library, game: Option<&Game>, code: i
     let label = "Back";
     let width = screen.button_hint_width(label);
     let hx = (ui::WIDTH - width) / 2;
-    screen.button_hint(hx, py + 152, ui::ButtonIcon::Cross, label, ui::COLOR_TEXT);
+    screen.button_hint(hx, py + 122, ui::ButtonIcon::Cross, label, ui::COLOR_TEXT);
 }
 
 fn draw_wrapped_text(
@@ -2765,7 +3158,7 @@ fn draw_wrapped_text(
             }
             line_start += ch.len_utf8();
         }
-        line_y += 14;
+        line_y += LINE_H;
         line_no += 1;
     }
 }
@@ -2774,11 +3167,11 @@ fn draw_task_error(screen: &Screen, item: &QueueItem) {
     screen.draw_background(0, 0);
     screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(24, 4, 10), 125);
 
-    let px = 36;
-    let py = 32;
-    let pw = 408;
-    screen.fill_rounded_rect_alpha(px, py, pw, 190, 11, ui::rgb(30, 9, 18), 232);
-    screen.fill_rounded_rect(px + 16, py + 14, 3, 18, 1, ui::COLOR_WARN);
+    let px = 42;
+    let py = 38;
+    let pw = 396;
+    screen.fill_rounded_rect_alpha(px, py, pw, 170, 9, ui::rgb(30, 9, 18), 232);
+    screen.fill_rounded_rect(px + 16, py + 14, 3, 14, 1, ui::COLOR_WARN);
     screen.text(
         px + 26,
         py + 12,
@@ -2790,7 +3183,7 @@ fn draw_task_error(screen: &Screen, item: &QueueItem) {
     draw_truncated(
         screen,
         px + 16,
-        py + 38,
+        py + 34,
         &item.name,
         pw - 32,
         ui::COLOR_TEXT,
@@ -2799,7 +3192,7 @@ fn draw_task_error(screen: &Screen, item: &QueueItem) {
     let mut meta_x = px + 16;
     screen.text(
         meta_x,
-        py + 58,
+        py + 50,
         &item.title_id,
         ui::COLOR_ACCENT,
         ui::COLOR_ERROR_BG,
@@ -2808,7 +3201,7 @@ fn draw_task_error(screen: &Screen, item: &QueueItem) {
     draw_truncated(
         screen,
         meta_x,
-        py + 58,
+        py + 50,
         &item.url,
         pw.saturating_sub(32 + (meta_x - px)),
         ui::COLOR_DIM,
@@ -2822,7 +3215,7 @@ fn draw_task_error(screen: &Screen, item: &QueueItem) {
     draw_wrapped_text(
         screen,
         px + 16,
-        py + 80,
+        py + 68,
         pw - 32,
         4,
         error,
@@ -2831,14 +3224,14 @@ fn draw_task_error(screen: &Screen, item: &QueueItem) {
     );
     screen.text(
         px + 16,
-        py + 142,
+        py + 126,
         "Check Wi-Fi and Memory Stick free space.",
         ui::COLOR_DIM,
         ui::COLOR_ERROR_BG,
     );
     screen.text(
         px + 16,
-        py + 162,
+        py + 142,
         "Error log: cache/errors.log",
         ui::COLOR_DIM,
         ui::COLOR_ERROR_BG,
@@ -2849,8 +3242,8 @@ fn draw_task_error(screen: &Screen, item: &QueueItem) {
     let back_w = screen.button_hint_width("Back");
     let total = retry_w + gap + back_w;
     let mut hx = (ui::WIDTH.saturating_sub(total)) / 2;
-    hx = screen.button_hint(hx, 232, ui::ButtonIcon::Cross, "Retry", ui::COLOR_TEXT) + gap;
-    let _ = screen.button_hint(hx, 232, ui::ButtonIcon::Circle, "Back", ui::COLOR_TEXT);
+    hx = screen.button_hint(hx, 222, ui::ButtonIcon::Cross, "Retry", ui::COLOR_TEXT) + gap;
+    let _ = screen.button_hint(hx, 222, ui::ButtonIcon::Circle, "Back", ui::COLOR_TEXT);
 }
 
 fn apply_extraction_outcome(queue: &mut [QueueItem], index: usize, outcome: Outcome) {
@@ -2899,12 +3292,15 @@ fn record_failure_event(queue: &mut QueueShared, id: u32, storage: &str) {
         .unwrap_or_else(|| String::from("Unknown error"));
     queue.failure_generation = queue.failure_generation.wrapping_add(1);
     queue.last_failed_id = id;
+    mark_queue_dirty(queue);
     append_error_log(storage, &title_id, &name, &detail, &error);
 }
 
 fn mark_item_failed(queue: &mut QueueShared, id: u32, storage: &str, message: String) {
     if let Some(item) = queue.items.iter_mut().find(|item| item.id == id) {
         item.status = QueueStatus::Failed;
+        item.speed_bps = 0;
+        item.eta_secs = 0;
         item.error = Some(message);
     }
     record_failure_event(queue, id, storage);
@@ -2921,6 +3317,7 @@ fn apply_extraction_by_id(queue: &mut QueueShared, id: u32, outcome: Outcome, st
     } else if queue.items[index].status == QueueStatus::Failed {
         record_failure_event(queue, id, storage);
     }
+    mark_queue_dirty(queue);
 }
 
 fn fail_pending_queue(message: &str) {
@@ -2929,11 +3326,14 @@ fn fail_pending_queue(message: &str) {
             if matches!(
                 item.status,
                 QueueStatus::Queued
+                    | QueueStatus::Connecting
                     | QueueStatus::Ready
                     | QueueStatus::Downloading
                     | QueueStatus::Extracting
             ) {
                 item.status = QueueStatus::Failed;
+                item.speed_bps = 0;
+                item.eta_secs = 0;
                 item.done = 0;
                 item.total = 0;
                 item.error = Some(format!("Setup: {message}"));
@@ -2943,6 +3343,7 @@ fn fail_pending_queue(message: &str) {
         if q.last_failed_id != 0 {
             q.failure_generation = q.failure_generation.wrapping_add(1);
         }
+        mark_queue_dirty(q);
         q.running = false;
     });
 }
@@ -3003,9 +3404,9 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                 q.items
                     .iter()
                     .find(|item| item.status == QueueStatus::Ready)
-                    .map(|item| (item.id, item.title_id.clone(), q.storage_device))
+                    .map(|item| (item.id, item.title_id.clone(), item.size, q.storage_device))
             });
-            if let Some((id, title_id, storage)) = ready {
+            if let Some((id, title_id, expected_size, storage)) = ready {
                 let part = download::pkg_part_path(storage, &title_id);
                 let temp = download::iso_temp_path(storage, &title_id);
                 let final_iso = download::iso_path(storage, &title_id);
@@ -3016,9 +3417,26 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                             item.status = QueueStatus::Done;
                             item.done = item.size;
                             item.total = item.size;
+                            item.speed_bps = 0;
+                            item.eta_secs = 0;
                             item.error = None;
                         }
                         q.done_generation = q.done_generation.wrapping_add(1);
+                        mark_queue_dirty(q);
+                    });
+                } else if sysio::free_space(storage).is_some_and(|free| free < expected_size) {
+                    let free = sysio::free_space(storage).unwrap_or(0);
+                    with_queue(|q| {
+                        mark_item_failed(
+                            q,
+                            id,
+                            storage,
+                            format!(
+                                "Extraction: Not enough free space (need ~{}, free {})",
+                                human_size_compact(expected_size),
+                                human_size_compact(free)
+                            ),
+                        )
                     });
                 } else if worker.start(&part, &temp, &final_iso) {
                     with_queue(|q| {
@@ -3026,8 +3444,11 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                             item.status = QueueStatus::Extracting;
                             item.done = 0;
                             item.total = 0;
+                            item.speed_bps = 0;
+                            item.eta_secs = 0;
                             item.error = None;
                         }
+                        mark_queue_dirty(q);
                     });
                     active_extract = Some(id);
                 } else {
@@ -3056,10 +3477,13 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
             let title_id = item.title_id.clone();
             let url = item.url.clone();
             let expected = item.size;
-            item.status = QueueStatus::Downloading;
+            item.status = QueueStatus::Connecting;
             item.done = 0;
             item.total = expected;
+            item.speed_bps = 0;
+            item.eta_secs = 0;
             item.error = None;
+            mark_queue_dirty(q);
             Some((id, title_id, url, expected, storage))
         });
 
@@ -3072,9 +3496,12 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                         item.status = QueueStatus::Done;
                         item.done = item.size;
                         item.total = item.size;
+                        item.speed_bps = 0;
+                        item.eta_secs = 0;
                         item.error = None;
                     }
                     q.done_generation = q.done_generation.wrapping_add(1);
+                    mark_queue_dirty(q);
                 });
                 continue;
             }
@@ -3090,7 +3517,10 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                         item.status = QueueStatus::Ready;
                         item.done = expected;
                         item.total = expected;
+                        item.speed_bps = 0;
+                        item.eta_secs = 0;
                     }
+                    mark_queue_dirty(q);
                 });
                 continue;
             }
@@ -3112,8 +3542,11 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                 with_queue(|q| {
                     if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
                         item.status = QueueStatus::Queued;
+                        item.speed_bps = 0;
+                        item.eta_secs = 0;
                         item.error = None;
                     }
+                    mark_queue_dirty(q);
                 });
                 break;
             }
@@ -3141,12 +3574,58 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
             let result = {
                 let worker_ref = &worker;
                 let extract_id = active_extract;
+                let mut sample_time = now_us();
+                let mut sample_done = start_offset;
+                let mut speed_bps = 0u64;
+                let mut on_network = |waiting: bool| {
+                    with_queue(|q| {
+                        if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                            let next = if waiting {
+                                QueueStatus::Connecting
+                            } else {
+                                QueueStatus::Downloading
+                            };
+                            if item.status != next {
+                                item.status = next;
+                                if waiting {
+                                    item.speed_bps = 0;
+                                    item.eta_secs = 0;
+                                }
+                            }
+                        }
+                    });
+                };
                 let mut on_progress = |done: u64, total: u64| -> bool {
+                    let now = now_us();
+                    let elapsed_us = (now.saturating_sub(sample_time)).max(0) as u64;
+                    if elapsed_us >= 400_000 {
+                        let delta = done.saturating_sub(sample_done);
+                        if delta > 0 {
+                            let instant = ((delta as u128 * 1_000_000u128)
+                                / elapsed_us.max(1) as u128)
+                                as u64;
+                            speed_bps = if speed_bps == 0 {
+                                instant
+                            } else {
+                                (speed_bps.saturating_mul(3).saturating_add(instant)) / 4
+                            };
+                        }
+                        sample_time = now;
+                        sample_done = done;
+                    }
+                    let eta = if speed_bps > 0 && total > done {
+                        (total - done + speed_bps / 2) / speed_bps
+                    } else {
+                        0
+                    };
                     let written = worker_ref.written();
                     with_queue(|q| {
                         if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                            item.status = QueueStatus::Downloading;
                             item.done = done;
                             item.total = total;
+                            item.speed_bps = speed_bps;
+                            item.eta_secs = eta;
                         }
                         if let Some(extract_id) = extract_id {
                             if let Some(item) =
@@ -3166,6 +3645,7 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                         expected,
                         &mut on_progress,
                         &mut should_cancel,
+                        &mut on_network,
                     ),
                     None => Err(http::Error::Canceled),
                 }
@@ -3177,8 +3657,11 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                             item.status = QueueStatus::Ready;
                             item.done = expected;
                             item.total = expected;
+                            item.speed_bps = 0;
+                            item.eta_secs = 0;
                             item.error = None;
                         }
+                        mark_queue_dirty(q);
                     });
                 }
                 Err(http::Error::Canceled) => {
@@ -3192,8 +3675,11 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                             item.status = QueueStatus::Queued;
                             item.done = partial;
                             item.total = expected;
+                            item.speed_bps = 0;
+                            item.eta_secs = 0;
                             item.error = None;
                         }
+                        mark_queue_dirty(q);
                     });
                     if !QUEUE_CANCEL.load(Ordering::Relaxed) {
                         with_queue(|q| {
@@ -3228,6 +3714,7 @@ unsafe extern "C" fn queue_manager_entry(_args: usize, _argp: *mut c_void) -> i3
                     matches!(
                         item.status,
                         QueueStatus::Queued
+                            | QueueStatus::Connecting
                             | QueueStatus::Ready
                             | QueueStatus::Downloading
                             | QueueStatus::Extracting
@@ -3307,9 +3794,16 @@ fn fetch_remote_icon(
         done <= icons::MAX_PNG_BYTES as u64 && !with_queue(|q| q.running)
     };
     let mut should_cancel = || with_queue(|q| q.running);
-    let result = client
-        .as_ref()
-        .map(|c| c.download_to_file(url, &temp, 0, &mut on_progress, &mut should_cancel));
+    let result = client.as_ref().map(|c| {
+        c.download_to_file(
+            url,
+            &temp,
+            0,
+            &mut on_progress,
+            &mut should_cancel,
+            &mut |_| {},
+        )
+    });
 
     if !matches!(result, Some(Ok(()))) {
         let _ = sysio::remove(&temp);
@@ -3641,7 +4135,35 @@ pub fn run() {
         library.catalog_error = Some(message);
     }
     with_queue(|q| q.storage_device = library.storage_device);
+    let (restored_queue, restored_pending) = restore_queue_from_disk(library.storage_device);
     spawn_icon_worker();
+    if restored_queue > 0 {
+        let queue_notice = if restored_pending > 0 || restored_queue > 0 {
+            match start_queue_if_idle(library.storage_device, false) {
+                QueueStart::Started => Some((
+                    format!("Queue restored: {restored_queue} item(s) - resuming"),
+                    ui::COLOR_ACCENT,
+                )),
+                QueueStart::NoSpace { need, free } => Some((
+                    format!(
+                        "Queue restored; need {} free {}",
+                        human_size_compact(need),
+                        human_size_compact(free)
+                    ),
+                    ui::COLOR_WARN,
+                )),
+                _ => Some((
+                    format!("Queue restored: {restored_queue} item(s)"),
+                    ui::COLOR_ACCENT,
+                )),
+            }
+        } else {
+            None
+        };
+        if startup_notice.is_none() {
+            startup_notice = queue_notice;
+        }
+    }
     let mut query = String::new();
     let mut region_filter: Option<Region> = None;
     let mut sort = SortOrder::NameAsc;
@@ -3678,37 +4200,53 @@ pub fn run() {
         if let &State::TaskError(id) = &state {
             if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
                 let name = with_queue(|q| {
-                    if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                    let mut changed_queue = false;
+                    let result = if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
                         if item.status == QueueStatus::Failed {
                             item.status = QueueStatus::Queued;
                             item.error = None;
                             item.done = 0;
                             item.total = item.size;
+                            item.speed_bps = 0;
+                            item.eta_secs = 0;
+                            changed_queue = true;
                         }
                         Some(item.name.clone())
                     } else {
                         None
+                    };
+                    if changed_queue {
+                        mark_queue_dirty(q);
                     }
+                    result
                 });
                 if let Some(name) = name {
                     let started = start_queue_if_idle(library.storage_device, false);
-                    let running = with_queue(|q| q.running);
                     state = State::Normal;
                     page = Page::Queue;
-                    if started {
-                        set_toast(&mut toast, format!("Retrying: {name}"), ui::COLOR_ACCENT);
-                    } else if running {
-                        set_toast(
+                    match started {
+                        QueueStart::Started => {
+                            set_toast(&mut toast, format!("Retrying: {name}"), ui::COLOR_ACCENT)
+                        }
+                        QueueStart::Running => set_toast(
                             &mut toast,
                             format!("Queued retry: {name}"),
                             ui::COLOR_ACCENT,
-                        );
-                    } else {
-                        set_toast(
+                        ),
+                        QueueStart::NoSpace { need, free } => set_toast(
+                            &mut toast,
+                            format!(
+                                "Not enough space: need {}, free {}",
+                                human_size_compact(need),
+                                human_size_compact(free)
+                            ),
+                            ui::COLOR_WARN,
+                        ),
+                        QueueStart::Empty | QueueStart::Failed => set_toast(
                             &mut toast,
                             String::from("Could not start queue worker"),
                             ui::COLOR_WARN,
-                        );
+                        ),
                     }
                 } else {
                     state = State::Normal;
@@ -3856,6 +4394,7 @@ pub fn run() {
                                     if status_removable(status) {
                                         let len = with_queue(|q| {
                                             q.items.retain(|item| item.title_id != title_id);
+                                            mark_queue_dirty(q);
                                             q.items.len()
                                         });
                                         if queue_selected >= len {
@@ -3875,29 +4414,46 @@ pub fn run() {
                                         );
                                     }
                                 } else {
-                                    let item = QueueItem {
-                                        id: 0,
-                                        title_id,
-                                        name: String::from(library.text(game.name)),
-                                        url: String::from(library.text(url)),
-                                        size: game.size,
-                                        status: QueueStatus::Queued,
-                                        done: 0,
-                                        total: game.size,
-                                        error: None,
-                                    };
-                                    if push_queue_item(item, library.storage_device) {
+                                    if let Some((need, free)) = space_preflight(
+                                        library.storage_device,
+                                        Some((&title_id, game.size)),
+                                    ) {
                                         set_toast(
                                             &mut toast,
-                                            format!("Queued: {}", library.text(game.name)),
-                                            ui::COLOR_ACCENT,
-                                        );
-                                    } else {
-                                        set_toast(
-                                            &mut toast,
-                                            String::from("Queue is full (32 items)"),
+                                            format!(
+                                                "Not enough space: need {}, free {}",
+                                                human_size_compact(need),
+                                                human_size_compact(free)
+                                            ),
                                             ui::COLOR_WARN,
                                         );
+                                    } else {
+                                        let item = QueueItem {
+                                            id: 0,
+                                            title_id,
+                                            name: String::from(library.text(game.name)),
+                                            url: String::from(library.text(url)),
+                                            size: game.size,
+                                            status: QueueStatus::Queued,
+                                            done: 0,
+                                            total: game.size,
+                                            speed_bps: 0,
+                                            eta_secs: 0,
+                                            error: None,
+                                        };
+                                        if push_queue_item(item, library.storage_device) {
+                                            set_toast(
+                                                &mut toast,
+                                                format!("Queued: {}", library.text(game.name)),
+                                                ui::COLOR_ACCENT,
+                                            );
+                                        } else {
+                                            set_toast(
+                                                &mut toast,
+                                                String::from("Queue is full (32 items)"),
+                                                ui::COLOR_WARN,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -4021,6 +4577,7 @@ pub fn run() {
                                 let status = q.items[queue_selected].status;
                                 if status_removable(status) {
                                     q.items.remove(queue_selected);
+                                    mark_queue_dirty(q);
                                     removed = true;
                                 } else {
                                     active = true;
@@ -4052,6 +4609,9 @@ pub fn run() {
                             q.items.retain(|item| {
                                 !matches!(item.status, QueueStatus::Done | QueueStatus::Failed)
                             });
+                            if q.items.len() != before {
+                                mark_queue_dirty(q);
+                            }
                             (q.items.len(), before - q.items.len())
                         });
                         if queue_selected >= new_len {
@@ -4116,34 +4676,27 @@ pub fn run() {
                                     changed = true;
                                 }
                             } else {
-                                let started = start_queue_if_idle(library.storage_device, true);
-                                if started {
-                                    set_toast(
+                                match start_queue_if_idle(library.storage_device, true) {
+                                    QueueStart::Started => set_toast(
                                         &mut toast,
                                         String::from("Queue started"),
                                         ui::COLOR_ACCENT,
-                                    );
-                                } else {
-                                    let (running, pending) = with_queue(|q| {
-                                        (
-                                            q.running,
-                                            q.items.iter().any(|item| {
-                                                matches!(
-                                                    item.status,
-                                                    QueueStatus::Queued
-                                                        | QueueStatus::Ready
-                                                        | QueueStatus::Failed
-                                                )
-                                            }),
-                                        )
-                                    });
-                                    if !running && pending {
-                                        set_toast(
-                                            &mut toast,
-                                            String::from("Could not start queue worker"),
-                                            ui::COLOR_WARN,
-                                        );
-                                    }
+                                    ),
+                                    QueueStart::NoSpace { need, free } => set_toast(
+                                        &mut toast,
+                                        format!(
+                                            "Not enough space: need {}, free {}",
+                                            human_size_compact(need),
+                                            human_size_compact(free)
+                                        ),
+                                        ui::COLOR_WARN,
+                                    ),
+                                    QueueStart::Failed => set_toast(
+                                        &mut toast,
+                                        String::from("Could not start queue worker"),
+                                        ui::COLOR_WARN,
+                                    ),
+                                    QueueStart::Running | QueueStart::Empty => {}
                                 }
                                 changed = true;
                             }
@@ -4168,6 +4721,8 @@ pub fn run() {
                 }
             }
         }
+
+        flush_queue_save();
 
         let generation = with_queue(|q| q.done_generation);
         if generation != seen_done_generation {

@@ -296,15 +296,21 @@ impl HttpClient {
         Ok(Self { template })
     }
 
-    fn wait_online(&self, should_cancel: &mut dyn FnMut() -> bool) -> Result<(), Error> {
+    fn wait_online(
+        &self,
+        should_cancel: &mut dyn FnMut() -> bool,
+        on_network: &mut dyn FnMut(bool),
+    ) -> Result<(), Error> {
         let mut state = sys::ApctlState::Disconnected;
         let code = unsafe { sys::sceNetApctlGetState(&mut state) };
         if code < 0 {
             return Err(Error::WifiState(code));
         }
         if matches!(state, sys::ApctlState::GotIp) {
+            on_network(false);
             return Ok(());
         }
+        on_network(true);
 
         if matches!(state, sys::ApctlState::Disconnected) {
             let code = unsafe { sys::sceNetApctlConnect(1) };
@@ -324,6 +330,7 @@ impl HttpClient {
                 return Err(Error::WifiState(code));
             }
             if matches!(state, sys::ApctlState::GotIp) {
+                on_network(false);
                 return Ok(());
             }
             let now = unsafe { sys::sceKernelGetSystemTimeWide() };
@@ -352,20 +359,28 @@ impl HttpClient {
         expected_size: u64,
         on_progress: &mut dyn FnMut(u64, u64) -> bool,
         should_cancel: &mut dyn FnMut() -> bool,
+        on_network: &mut dyn FnMut(bool),
     ) -> Result<(), Error> {
         let existing = if sysio::exists(path) {
             sysio::file_size(path).ok_or(Error::Io)?
         } else {
             0
         };
-        match self.download_streaming(url, path, expected_size, on_progress, should_cancel) {
+        match self.download_streaming(
+            url,
+            path,
+            expected_size,
+            on_progress,
+            should_cancel,
+            on_network,
+        ) {
             Err(Error::Incomplete { expected, received })
                 if expected_size > RANGE_FALLBACK_THRESHOLD && received <= existing =>
             {
                 if should_cancel() {
                     return Err(Error::Canceled);
                 }
-                self.download_in_ranges(url, path, expected, on_progress, should_cancel)
+                self.download_in_ranges(url, path, expected, on_progress, should_cancel, on_network)
             }
             other => other,
         }
@@ -378,6 +393,7 @@ impl HttpClient {
         expected_size: u64,
         on_progress: &mut dyn FnMut(u64, u64) -> bool,
         should_cancel: &mut dyn FnMut() -> bool,
+        on_network: &mut dyn FnMut(bool),
     ) -> Result<(), Error> {
         let existing = if sysio::exists(path) {
             sysio::file_size(path).ok_or(Error::Io)?
@@ -401,7 +417,7 @@ impl HttpClient {
             return Err(Error::UrlTooLong);
         };
 
-        self.wait_online(should_cancel)?;
+        self.wait_online(should_cancel, on_network)?;
         if should_cancel() {
             return Err(Error::Canceled);
         }
@@ -536,6 +552,7 @@ impl HttpClient {
         expected_size: u64,
         on_progress: &mut dyn FnMut(u64, u64) -> bool,
         should_cancel: &mut dyn FnMut() -> bool,
+        on_network: &mut dyn FnMut(bool),
     ) -> Result<(), Error> {
         if expected_size == 0 {
             return Err(Error::Incomplete {
@@ -568,7 +585,7 @@ impl HttpClient {
             ResumePlan::Start | ResumePlan::Restart => 0,
         };
 
-        self.wait_online(should_cancel)?;
+        self.wait_online(should_cancel, on_network)?;
         if should_cancel() {
             return Err(Error::Canceled);
         }

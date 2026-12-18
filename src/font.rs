@@ -21,11 +21,11 @@ const MAX_GLYPH_H: usize = 24;
 const GLYPH_PIXELS: usize = MAX_GLYPH_W * MAX_GLYPH_H;
 const MAP_LEN: usize = 65536;
 const ELLIPSIS: &str = "...";
-const SCALE_NUM: i32 = 2;
-const SCALE_DEN: i32 = 3;
+const SCALE_NUM: i32 = 1;
+const SCALE_DEN: i32 = 2;
 
 /// Baseline offset from the top of a text line, in pixels.
-pub const ASCENT: usize = 11;
+pub const ASCENT: usize = 8;
 
 const ALLOC_HEADER: usize = 16;
 

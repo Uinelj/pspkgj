@@ -1,5 +1,6 @@
 //! Thin wrappers over the PSP file APIs.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -237,4 +238,54 @@ pub fn rename(old_path: &str, new_path: &str) -> bool {
         return false;
     };
     unsafe { sys::sceIoRename(old_ptr, new_ptr) >= 0 }
+}
+
+#[repr(C)]
+struct DeviceSize {
+    max_clusters: u32,
+    free_clusters: u32,
+    max_sectors: u32,
+    sector_size: u32,
+    sector_count: u32,
+}
+
+/// Free bytes reported by the storage device (Memory Stick or PSP Go storage).
+/// Returns `None` when the device does not support the capacity query.
+pub fn free_space(device: &str) -> Option<u64> {
+    let mut buf = [0u8; PATH_BUF_LEN];
+    let device_name = if device.ends_with(':') {
+        String::from(device)
+    } else {
+        format!("{device}:")
+    };
+    let Some(dev_ptr) = c_path(&device_name, &mut buf) else {
+        return None;
+    };
+    let mut info = DeviceSize {
+        max_clusters: 0,
+        free_clusters: 0,
+        max_sectors: 0,
+        sector_size: 0,
+        sector_count: 0,
+    };
+    let info_ptr = &mut info as *mut DeviceSize as u32;
+    let mut arg = info_ptr;
+    let code = unsafe {
+        sys::sceIoDevctl(
+            dev_ptr,
+            0x0242_5818,
+            &mut arg as *mut u32 as *mut c_void,
+            4,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if code < 0 {
+        return None;
+    }
+    let cluster = u64::from(info.sector_size).checked_mul(u64::from(info.sector_count))?;
+    if cluster == 0 {
+        return None;
+    }
+    u64::from(info.free_clusters).checked_mul(cluster)
 }
