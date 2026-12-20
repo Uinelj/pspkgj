@@ -1,6 +1,6 @@
 [package]
 name = "pkgp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A pkgj-style game launcher for the Sony PSP, built with rust-psp"
 publish = false

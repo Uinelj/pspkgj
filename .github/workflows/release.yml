@@ -36,10 +36,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist
+          mkdir -p dist/psp-root/PSP/GAME/pkgp
           cp target/mipsel-sony-psp/release/pkgp.EBOOT.PBP "dist/pkgp-${GITHUB_REF_NAME}.EBOOT.PBP"
+          cp target/mipsel-sony-psp/release/pkgp.EBOOT.PBP dist/psp-root/PSP/GAME/pkgp/EBOOT.PBP
+          python3 - <<'PYZIP'
+          import os, zipfile
+          name = os.environ["GITHUB_REF_NAME"]
+          with zipfile.ZipFile(f"dist/pkgp-{name}-psp.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              z.write("dist/psp-root/PSP/GAME/pkgp/EBOOT.PBP", "PSP/GAME/pkgp/EBOOT.PBP")
+          PYZIP
+          rm -rf dist/psp-root
           cd dist
-          sha256sum "pkgp-${GITHUB_REF_NAME}.EBOOT.PBP" > sha256sums.txt
+          sha256sum "pkgp-${GITHUB_REF_NAME}.EBOOT.PBP" "pkgp-${GITHUB_REF_NAME}-psp.zip" > sha256sums.txt
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4

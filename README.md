@@ -19,9 +19,10 @@ resumable HTTP Range transfers.
 
 ## Installing
 
-Prebuilt release EBOOTs are published on the
-[GitHub Releases page](https://github.com/Uinelj/pspkgj/releases). The first
-release is `v0.1` (`pkgp-v0.1.EBOOT.PBP` plus `sha256sums.txt`).
+Prebuilt releases are published on the
+[GitHub Releases page](https://github.com/Uinelj/pspkgj/releases). The latest
+release is `v0.2`, which provides a ready-to-copy PSP zip package
+(`pkgp-v0.2-psp.zip`), the raw `pkgp-v0.2.EBOOT.PBP`, and `sha256sums.txt`.
 
 Requirements:
 
@@ -35,31 +36,43 @@ Requirements:
 
 Install steps:
 
-1. Download `pkgp-<version>.EBOOT.PBP` and `sha256sums.txt` from the release.
-   Optionally verify the checksum:
+1. Download `pkgp-<version>-psp.zip` (recommended) or the raw
+   `pkgp-<version>.EBOOT.PBP`, plus `sha256sums.txt`, from the release.
+   Optionally verify the zip checksum:
 
    ```sh
-   shasum -a 256 pkgp-v0.1.EBOOT.PBP
+   shasum -a 256 pkgp-v0.2-psp.zip
    ```
 
-   On Linux use `sha256sum` instead of `shasum -a 256`.
+   On Linux use `sha256sum` instead of `shasum -a 256`. The value should match
+   the entry in `sha256sums.txt`.
 
 2. Connect the PSP to your computer over USB and enable **USB Connection**
    from the PSP XMB, or mount the Memory Stick with a card reader. On macOS
    the mounted card usually appears as `/Volumes/PSP`.
 
-3. Create the homebrew folder and copy the release EBOOT **renamed to
-   `EBOOT.PBP`**:
+3. Install the homebrew into `PSP/GAME/pkgp/`:
+
+   - **Ready-to-push zip:** extract `pkgp-v0.2-psp.zip` at the root of the
+     Memory Stick (or PSP Go storage). It already contains the correct path
+     `PSP/GAME/pkgp/EBOOT.PBP`:
+
+     ```sh
+     unzip pkgp-v0.2-psp.zip -d /Volumes/PSP
+     ```
+
+   - **Raw EBOOT:** create the folder and copy the versioned download renamed
+     to `EBOOT.PBP`:
+
+     ```sh
+     mkdir -p /Volumes/PSP/PSP/GAME/pkgp
+     cp pkgp-v0.2.EBOOT.PBP /Volumes/PSP/PSP/GAME/pkgp/EBOOT.PBP
+     ```
+
+   Final locations:
 
    - PSP Memory Stick: `ms0:/PSP/GAME/pkgp/EBOOT.PBP`
    - PSP Go internal storage: `ef0:/PSP/GAME/pkgp/EBOOT.PBP`
-
-   For example, with a mounted Memory Stick:
-
-   ```sh
-   mkdir -p /Volumes/PSP/PSP/GAME/pkgp
-   cp pkgp-v0.1.EBOOT.PBP /Volumes/PSP/PSP/GAME/pkgp/EBOOT.PBP
-   ```
 
    The folder name `pkgp` and the file name `EBOOT.PBP` are required for the
    PSP XMB to show the homebrew.
@@ -114,17 +127,20 @@ show the same warnings with this toolchain.
 
 ### Releases and CI
 
-Pushing a version tag matching `v*` (for example `v0.1`) triggers the
+Pushing a version tag matching `v*` (for example `v0.2`) triggers the
 `Build and Release PSP Homebrew` GitHub Actions workflow. It installs Rust
 nightly with `rust-src` plus `cargo-psp 0.2.10`, runs `cargo host-test`,
 builds the release EBOOT with `cargo psp --release`, uploads a workflow
 artifact, and creates the matching GitHub Release with:
 
-- `pkgp-<tag>.EBOOT.PBP`
-- `sha256sums.txt`
+- `pkgp-<tag>-psp.zip` — ready-to-extract package containing
+  `PSP/GAME/pkgp/EBOOT.PBP`
+- `pkgp-<tag>.EBOOT.PBP` — raw release EBOOT
+- `sha256sums.txt` — checksums for both downloads
 
-The first tagged release is `v0.1`. Install the EBOOT at
-`ms0:/PSP/GAME/pkgp/EBOOT.PBP` (or `ef0:` on a PSP Go).
+The current tagged release is `v0.2`. Extract the zip at the root of the
+Memory Stick (or PSP Go storage), or copy the raw EBOOT to
+`ms0:/PSP/GAME/pkgp/EBOOT.PBP` / `ef0:/PSP/GAME/pkgp/EBOOT.PBP`.
 
 ## Usage
 
