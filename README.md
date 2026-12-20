@@ -21,8 +21,8 @@ resumable HTTP Range transfers.
 
 Prebuilt releases are published on the
 [GitHub Releases page](https://github.com/Uinelj/pspkgj/releases). The latest
-release is `v0.3`, which provides a ready-to-copy PSP zip package
-(`pkgp-v0.3-psp.zip`), the raw `pkgp-v0.3.EBOOT.PBP`, and `sha256sums.txt`.
+release is `v0.3.1`, which provides a ready-to-copy PSP zip package
+(`pkgp-v0.3.1-psp.zip`), the raw `pkgp-v0.3.1.EBOOT.PBP`, and `sha256sums.txt`.
 
 Requirements:
 
@@ -41,7 +41,7 @@ Install steps:
    Optionally verify the zip checksum:
 
    ```sh
-   shasum -a 256 pkgp-v0.3-psp.zip
+   shasum -a 256 pkgp-v0.3.1-psp.zip
    ```
 
    On Linux use `sha256sum` instead of `shasum -a 256`. The value should match
@@ -53,12 +53,12 @@ Install steps:
 
 3. Install the homebrew into `PSP/GAME/pkgp/`:
 
-   - **Ready-to-push zip:** extract `pkgp-v0.3-psp.zip` at the root of the
+   - **Ready-to-push zip:** extract `pkgp-v0.3.1-psp.zip` at the root of the
      Memory Stick (or PSP Go storage). It already contains the correct path
      `PSP/GAME/pkgp/EBOOT.PBP`:
 
      ```sh
-     unzip pkgp-v0.3-psp.zip -d /Volumes/PSP
+     unzip pkgp-v0.3.1-psp.zip -d /Volumes/PSP
      ```
 
    - **Raw EBOOT:** create the folder and copy the versioned download renamed
@@ -66,7 +66,7 @@ Install steps:
 
      ```sh
      mkdir -p /Volumes/PSP/PSP/GAME/pkgp
-     cp pkgp-v0.3.EBOOT.PBP /Volumes/PSP/PSP/GAME/pkgp/EBOOT.PBP
+     cp pkgp-v0.3.1.EBOOT.PBP /Volumes/PSP/PSP/GAME/pkgp/EBOOT.PBP
      ```
 
    Final locations:
@@ -127,7 +127,7 @@ show the same warnings with this toolchain.
 
 ### Releases and CI
 
-Pushing a version tag matching `v*` (for example `v0.3`) triggers the
+Pushing a version tag matching `v*` (for example `v0.3.1`) triggers the
 `Build and Release PSP Homebrew` GitHub Actions workflow. It installs Rust
 nightly with `rust-src` plus `cargo-psp 0.2.10`, runs `cargo host-test`,
 builds the release EBOOT with `cargo psp --release`, uploads a workflow
@@ -138,7 +138,7 @@ artifact, and creates the matching GitHub Release with:
 - `pkgp-<tag>.EBOOT.PBP` — raw release EBOOT
 - `sha256sums.txt` — checksums for both downloads
 
-The current tagged release is `v0.3`. Extract the zip at the root of the
+The current tagged release is `v0.3.1`. Extract the zip at the root of the
 Memory Stick (or PSP Go storage), or copy the raw EBOOT to
 `ms0:/PSP/GAME/pkgp/EBOOT.PBP` / `ef0:/PSP/GAME/pkgp/EBOOT.PBP`.
 

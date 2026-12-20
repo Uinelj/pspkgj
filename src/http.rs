@@ -198,11 +198,16 @@ fn acquire_network_stack() -> Result<(), Error> {
     }
 
     let result = (|| -> Result<(), Error> {
+        // rust-psp's NetModule enum omits PSP_NET_MODULE_PARSEHTTP (5),
+        // so its `NetHttp` discriminant is actually ParseHTTP and `NetSsl`
+        // is actually PSP_NET_MODULE_HTTP (6). The real HTTP module must
+        // be loaded or `sceHttpInit` fails on PSP hardware.
         let modules = [
             (NetModule::NetCommon, "NetCommon"),
             (NetModule::NetInet, "NetInet"),
             (NetModule::NetParseUri, "NetParseUri"),
-            (NetModule::NetHttp, "NetHttp"),
+            (NetModule::NetHttp, "NetParseHttp"),
+            (NetModule::NetSsl, "NetHttp"),
         ];
         for (module, name) in modules {
             let code = unsafe { sys::sceUtilityLoadNetModule(module) };
@@ -269,6 +274,7 @@ fn release_network_stack() {
             sys::sceNetResolverTerm();
             sys::sceNetInetTerm();
             sys::sceNetTerm();
+            sys::sceUtilityUnloadNetModule(NetModule::NetSsl);
             sys::sceUtilityUnloadNetModule(NetModule::NetHttp);
             sys::sceUtilityUnloadNetModule(NetModule::NetParseUri);
             sys::sceUtilityUnloadNetModule(NetModule::NetInet);
@@ -298,7 +304,7 @@ impl HttpClient {
 
     fn new_with_timeouts(connect_us: u32, send_us: u32, recv_us: u32) -> Result<Self, Error> {
         acquire_network_stack()?;
-        let mut agent = *b"pkgp/0.3\0";
+        let mut agent = *b"pkgp/0.3.1\0";
         let template = unsafe { sys::sceHttpCreateTemplate(agent.as_mut_ptr(), 1, 0) };
         if template < 0 {
             release_network_stack();
