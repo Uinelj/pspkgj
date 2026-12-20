@@ -149,6 +149,7 @@ impl Drop for RequestGuard {
 
 static NET_STATE_LOCK: AtomicBool = AtomicBool::new(false);
 static NET_REFCOUNT: AtomicU32 = AtomicU32::new(0);
+static NET_BASE_HELD: AtomicBool = AtomicBool::new(false);
 
 fn lock_net_state() {
     while NET_STATE_LOCK
@@ -163,6 +164,26 @@ fn lock_net_state() {
 
 fn unlock_net_state() {
     NET_STATE_LOCK.store(false, Ordering::Release);
+}
+
+/// Initializes the PSP network stack and keeps one reference alive for the
+/// rest of the session. This lets the UI open the native network connection
+/// dialog without tearing down the APCTL connection when temporary clients
+/// are dropped.
+pub fn ensure_network_base() -> Result<(), Error> {
+    if NET_BASE_HELD.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    acquire_network_stack()?;
+    NET_BASE_HELD.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Whether APCTL currently reports an infrastructure connection with an IP.
+pub fn is_online() -> bool {
+    let mut state = sys::ApctlState::Disconnected;
+    let code = unsafe { sys::sceNetApctlGetState(&mut state) };
+    code >= 0 && matches!(state, sys::ApctlState::GotIp)
 }
 
 /// Initializes the shared PSP network/HTTP stack once. Queue and icon HTTP
@@ -277,7 +298,7 @@ impl HttpClient {
 
     fn new_with_timeouts(connect_us: u32, send_us: u32, recv_us: u32) -> Result<Self, Error> {
         acquire_network_stack()?;
-        let mut agent = *b"pkgp/0.2\0";
+        let mut agent = *b"pkgp/0.3\0";
         let template = unsafe { sys::sceHttpCreateTemplate(agent.as_mut_ptr(), 1, 0) };
         if template < 0 {
             release_network_stack();

@@ -19,6 +19,7 @@ use pkgp::region::Region;
 
 use crate::http::{self, HttpClient};
 use crate::icons::{self, IconRequest, IconStore};
+use crate::netconf::{self, NetconfOutcome};
 use crate::osk::{self, OskOutcome};
 use crate::sysio::{self, File};
 use crate::systemctrl;
@@ -646,27 +647,59 @@ enum QueueStart {
     Running,
     Empty,
     NoSpace { need: u64, free: u64 },
+    NoNetwork,
     Failed,
 }
 
-fn start_queue_if_idle(storage: &'static str, retry_failed: bool) -> QueueStart {
-    let result = with_queue(|q| {
+fn start_queue_if_idle(screen: &Screen, storage: &'static str, retry_failed: bool) -> QueueStart {
+    let (running, has_work, need, free, needs_network) = with_queue(|q| {
         q.storage_device = storage;
-        if q.running {
-            return QueueStart::Running;
-        }
         let has_work = q.items.iter().any(|item| {
             matches!(item.status, QueueStatus::Queued | QueueStatus::Ready)
                 || (retry_failed && item.status == QueueStatus::Failed)
         });
-        if !has_work {
-            return QueueStart::Empty;
+        let needs_network = q.items.iter().any(|item| match item.status {
+            QueueStatus::Queued => true,
+            QueueStatus::Failed if retry_failed => !item.error.as_deref().is_some_and(|error| {
+                error.starts_with("Extraction:") || error.starts_with("Launch:")
+            }),
+            _ => false,
+        });
+        let need = if !q.running && has_work {
+            queue_need_for_items(&q.items, storage, None, retry_failed)
+        } else {
+            0
+        };
+        (
+            q.running,
+            has_work,
+            need,
+            sysio::free_space(storage),
+            needs_network,
+        )
+    });
+    if running {
+        return QueueStart::Running;
+    }
+    if !has_work {
+        return QueueStart::Empty;
+    }
+    if let Some(free) = free {
+        if need > free {
+            return QueueStart::NoSpace { need, free };
         }
-        let need = queue_need_for_items(&q.items, storage, None, retry_failed);
-        if let Some(free) = sysio::free_space(storage) {
-            if need > free {
-                return QueueStart::NoSpace { need, free };
-            }
+    }
+    // Prompt with the firmware's Network Connection dialog before starting
+    // background work. This is required on real PSPs when the console is not
+    // already connected via its saved infrastructure profile.
+    if needs_network && !matches!(ensure_network_prompt(screen), Ok(true)) {
+        return QueueStart::NoNetwork;
+    }
+
+    let result = with_queue(|q| {
+        q.storage_device = storage;
+        if q.running {
+            return QueueStart::Running;
         }
         if retry_failed {
             let mut changed = false;
@@ -1825,6 +1858,37 @@ fn draw_catalog_error(screen: &Screen, message: &str, frame: u32) {
     let _ = screen.button_hint(x, 222, ui::ButtonIcon::Circle, "Skip", ui::COLOR_TEXT);
 }
 
+/// Ensures the network stack is initialized and prompts with the native PSP
+/// Network Connection dialog when there is no active infrastructure link.
+/// Returns `Ok(true)` when online, `Ok(false)` when the user cancelled and
+/// `Err` for initialization/dialog failures.
+fn ensure_network_prompt(screen: &Screen) -> Result<bool, String> {
+    if let Err(err) = http::ensure_network_base() {
+        return Err(format!("Network init: {err}"));
+    }
+    if http::is_online() {
+        return Ok(true);
+    }
+    screen.prepare_dialog_overlay();
+    match netconf::prompt_connect(screen.displayed_ptr()) {
+        NetconfOutcome::Connected => {
+            for _ in 0..20 {
+                if http::is_online() {
+                    return Ok(true);
+                }
+                unsafe {
+                    sys::sceKernelDelayThread(50_000);
+                }
+            }
+            Err(String::from("Wi-Fi connection did not finish"))
+        }
+        NetconfOutcome::Cancelled => Ok(false),
+        NetconfOutcome::Failed(code) => {
+            Err(format!("Network dialog failed (0x{:08X})", code as u32))
+        }
+    }
+}
+
 fn fetch_catalog(screen: &Screen, device: &'static str) -> CatalogFetch {
     let app_dir = download::app_dir(device);
     if !sysio::mkdir_all(&app_dir) {
@@ -1840,6 +1904,13 @@ fn fetch_catalog(screen: &Screen, device: &'static str) -> CatalogFetch {
         Ok(client) => client,
         Err(err) => return CatalogFetch::Failed(format!("{err}")),
     };
+    draw_catalog_progress(screen, "Connect to Wi-Fi...", 0, 0);
+    screen.present();
+    match ensure_network_prompt(screen) {
+        Ok(true) => {}
+        Ok(false) => return CatalogFetch::Skipped,
+        Err(message) => return CatalogFetch::Failed(message),
+    }
     draw_catalog_progress(screen, "Waiting for Wi-Fi...", 0, 0);
     screen.present();
 
@@ -4139,7 +4210,7 @@ pub fn run() {
     spawn_icon_worker();
     if restored_queue > 0 {
         let queue_notice = if restored_pending > 0 || restored_queue > 0 {
-            match start_queue_if_idle(library.storage_device, false) {
+            match start_queue_if_idle(&screen, library.storage_device, false) {
                 QueueStart::Started => Some((
                     format!("Queue restored: {restored_queue} item(s) - resuming"),
                     ui::COLOR_ACCENT,
@@ -4150,6 +4221,10 @@ pub fn run() {
                         human_size_compact(need),
                         human_size_compact(free)
                     ),
+                    ui::COLOR_WARN,
+                )),
+                QueueStart::NoNetwork => Some((
+                    format!("Queue restored: {restored_queue} item(s) - Wi-Fi required"),
                     ui::COLOR_WARN,
                 )),
                 _ => Some((
@@ -4199,58 +4274,85 @@ pub fn run() {
 
         if let &State::TaskError(id) = &state {
             if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
-                let name = with_queue(|q| {
-                    let mut changed_queue = false;
-                    let result = if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
-                        if item.status == QueueStatus::Failed {
-                            item.status = QueueStatus::Queued;
-                            item.error = None;
-                            item.done = 0;
-                            item.total = item.size;
-                            item.speed_bps = 0;
-                            item.eta_secs = 0;
-                            changed_queue = true;
+                match ensure_network_prompt(&screen) {
+                    Ok(true) => {
+                        let name = with_queue(|q| {
+                            let mut changed_queue = false;
+                            let result =
+                                if let Some(item) = q.items.iter_mut().find(|item| item.id == id) {
+                                    if item.status == QueueStatus::Failed {
+                                        item.status = QueueStatus::Queued;
+                                        item.error = None;
+                                        item.done = 0;
+                                        item.total = item.size;
+                                        item.speed_bps = 0;
+                                        item.eta_secs = 0;
+                                        changed_queue = true;
+                                    }
+                                    Some(item.name.clone())
+                                } else {
+                                    None
+                                };
+                            if changed_queue {
+                                mark_queue_dirty(q);
+                            }
+                            result
+                        });
+                        if let Some(name) = name {
+                            let started =
+                                start_queue_if_idle(&screen, library.storage_device, false);
+                            state = State::Normal;
+                            page = Page::Queue;
+                            match started {
+                                QueueStart::Started => set_toast(
+                                    &mut toast,
+                                    format!("Retrying: {name}"),
+                                    ui::COLOR_ACCENT,
+                                ),
+                                QueueStart::Running => set_toast(
+                                    &mut toast,
+                                    format!("Queued retry: {name}"),
+                                    ui::COLOR_ACCENT,
+                                ),
+                                QueueStart::NoSpace { need, free } => set_toast(
+                                    &mut toast,
+                                    format!(
+                                        "Not enough space: need {}, free {}",
+                                        human_size_compact(need),
+                                        human_size_compact(free)
+                                    ),
+                                    ui::COLOR_WARN,
+                                ),
+                                QueueStart::NoNetwork => set_toast(
+                                    &mut toast,
+                                    String::from("Wi-Fi connection required"),
+                                    ui::COLOR_WARN,
+                                ),
+                                QueueStart::Empty | QueueStart::Failed => set_toast(
+                                    &mut toast,
+                                    String::from("Could not start queue worker"),
+                                    ui::COLOR_WARN,
+                                ),
+                            }
+                        } else {
+                            state = State::Normal;
+                            page = Page::Queue;
                         }
-                        Some(item.name.clone())
-                    } else {
-                        None
-                    };
-                    if changed_queue {
-                        mark_queue_dirty(q);
                     }
-                    result
-                });
-                if let Some(name) = name {
-                    let started = start_queue_if_idle(library.storage_device, false);
-                    state = State::Normal;
-                    page = Page::Queue;
-                    match started {
-                        QueueStart::Started => {
-                            set_toast(&mut toast, format!("Retrying: {name}"), ui::COLOR_ACCENT)
-                        }
-                        QueueStart::Running => set_toast(
+                    Ok(false) => {
+                        state = State::Normal;
+                        page = Page::Queue;
+                        set_toast(
                             &mut toast,
-                            format!("Queued retry: {name}"),
-                            ui::COLOR_ACCENT,
-                        ),
-                        QueueStart::NoSpace { need, free } => set_toast(
-                            &mut toast,
-                            format!(
-                                "Not enough space: need {}, free {}",
-                                human_size_compact(need),
-                                human_size_compact(free)
-                            ),
+                            String::from("Wi-Fi connection canceled"),
                             ui::COLOR_WARN,
-                        ),
-                        QueueStart::Empty | QueueStart::Failed => set_toast(
-                            &mut toast,
-                            String::from("Could not start queue worker"),
-                            ui::COLOR_WARN,
-                        ),
+                        );
                     }
-                } else {
-                    state = State::Normal;
-                    page = Page::Queue;
+                    Err(message) => {
+                        state = State::Normal;
+                        page = Page::Queue;
+                        set_toast(&mut toast, format!("Wi-Fi: {message}"), ui::COLOR_WARN);
+                    }
                 }
                 changed = true;
             } else if just_pressed(now, prev, sys::CtrlButtons::CIRCLE)
@@ -4428,31 +4530,54 @@ pub fn run() {
                                             ui::COLOR_WARN,
                                         );
                                     } else {
-                                        let item = QueueItem {
-                                            id: 0,
-                                            title_id,
-                                            name: String::from(library.text(game.name)),
-                                            url: String::from(library.text(url)),
-                                            size: game.size,
-                                            status: QueueStatus::Queued,
-                                            done: 0,
-                                            total: game.size,
-                                            speed_bps: 0,
-                                            eta_secs: 0,
-                                            error: None,
-                                        };
-                                        if push_queue_item(item, library.storage_device) {
-                                            set_toast(
-                                                &mut toast,
-                                                format!("Queued: {}", library.text(game.name)),
-                                                ui::COLOR_ACCENT,
-                                            );
+                                        let running = with_queue(|q| q.running);
+                                        let network = if running {
+                                            Ok(true)
                                         } else {
-                                            set_toast(
+                                            ensure_network_prompt(&screen)
+                                        };
+                                        match network {
+                                            Ok(true) => {
+                                                let item = QueueItem {
+                                                    id: 0,
+                                                    title_id,
+                                                    name: String::from(library.text(game.name)),
+                                                    url: String::from(library.text(url)),
+                                                    size: game.size,
+                                                    status: QueueStatus::Queued,
+                                                    done: 0,
+                                                    total: game.size,
+                                                    speed_bps: 0,
+                                                    eta_secs: 0,
+                                                    error: None,
+                                                };
+                                                if push_queue_item(item, library.storage_device) {
+                                                    set_toast(
+                                                        &mut toast,
+                                                        format!(
+                                                            "Queued: {}",
+                                                            library.text(game.name)
+                                                        ),
+                                                        ui::COLOR_ACCENT,
+                                                    );
+                                                } else {
+                                                    set_toast(
+                                                        &mut toast,
+                                                        String::from("Queue is full (32 items)"),
+                                                        ui::COLOR_WARN,
+                                                    );
+                                                }
+                                            }
+                                            Ok(false) => set_toast(
                                                 &mut toast,
-                                                String::from("Queue is full (32 items)"),
+                                                String::from("Wi-Fi connection canceled"),
                                                 ui::COLOR_WARN,
-                                            );
+                                            ),
+                                            Err(message) => set_toast(
+                                                &mut toast,
+                                                format!("Wi-Fi: {message}"),
+                                                ui::COLOR_WARN,
+                                            ),
                                         }
                                     }
                                 }
@@ -4676,7 +4801,7 @@ pub fn run() {
                                     changed = true;
                                 }
                             } else {
-                                match start_queue_if_idle(library.storage_device, true) {
+                                match start_queue_if_idle(&screen, library.storage_device, true) {
                                     QueueStart::Started => set_toast(
                                         &mut toast,
                                         String::from("Queue started"),
@@ -4689,6 +4814,11 @@ pub fn run() {
                                             human_size_compact(need),
                                             human_size_compact(free)
                                         ),
+                                        ui::COLOR_WARN,
+                                    ),
+                                    QueueStart::NoNetwork => set_toast(
+                                        &mut toast,
+                                        String::from("Wi-Fi connection required"),
                                         ui::COLOR_WARN,
                                     ),
                                     QueueStart::Failed => set_toast(

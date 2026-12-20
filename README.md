@@ -21,8 +21,8 @@ resumable HTTP Range transfers.
 
 Prebuilt releases are published on the
 [GitHub Releases page](https://github.com/Uinelj/pspkgj/releases). The latest
-release is `v0.2`, which provides a ready-to-copy PSP zip package
-(`pkgp-v0.2-psp.zip`), the raw `pkgp-v0.2.EBOOT.PBP`, and `sha256sums.txt`.
+release is `v0.3`, which provides a ready-to-copy PSP zip package
+(`pkgp-v0.3-psp.zip`), the raw `pkgp-v0.3.EBOOT.PBP`, and `sha256sums.txt`.
 
 Requirements:
 
@@ -41,7 +41,7 @@ Install steps:
    Optionally verify the zip checksum:
 
    ```sh
-   shasum -a 256 pkgp-v0.2-psp.zip
+   shasum -a 256 pkgp-v0.3-psp.zip
    ```
 
    On Linux use `sha256sum` instead of `shasum -a 256`. The value should match
@@ -53,12 +53,12 @@ Install steps:
 
 3. Install the homebrew into `PSP/GAME/pkgp/`:
 
-   - **Ready-to-push zip:** extract `pkgp-v0.2-psp.zip` at the root of the
+   - **Ready-to-push zip:** extract `pkgp-v0.3-psp.zip` at the root of the
      Memory Stick (or PSP Go storage). It already contains the correct path
      `PSP/GAME/pkgp/EBOOT.PBP`:
 
      ```sh
-     unzip pkgp-v0.2-psp.zip -d /Volumes/PSP
+     unzip pkgp-v0.3-psp.zip -d /Volumes/PSP
      ```
 
    - **Raw EBOOT:** create the folder and copy the versioned download renamed
@@ -66,7 +66,7 @@ Install steps:
 
      ```sh
      mkdir -p /Volumes/PSP/PSP/GAME/pkgp
-     cp pkgp-v0.2.EBOOT.PBP /Volumes/PSP/PSP/GAME/pkgp/EBOOT.PBP
+     cp pkgp-v0.3.EBOOT.PBP /Volumes/PSP/PSP/GAME/pkgp/EBOOT.PBP
      ```
 
    Final locations:
@@ -127,7 +127,7 @@ show the same warnings with this toolchain.
 
 ### Releases and CI
 
-Pushing a version tag matching `v*` (for example `v0.2`) triggers the
+Pushing a version tag matching `v*` (for example `v0.3`) triggers the
 `Build and Release PSP Homebrew` GitHub Actions workflow. It installs Rust
 nightly with `rust-src` plus `cargo-psp 0.2.10`, runs `cargo host-test`,
 builds the release EBOOT with `cargo psp --release`, uploads a workflow
@@ -138,7 +138,7 @@ artifact, and creates the matching GitHub Release with:
 - `pkgp-<tag>.EBOOT.PBP` — raw release EBOOT
 - `sha256sums.txt` — checksums for both downloads
 
-The current tagged release is `v0.2`. Extract the zip at the root of the
+The current tagged release is `v0.3`. Extract the zip at the root of the
 Memory Stick (or PSP Go storage), or copy the raw EBOOT to
 `ms0:/PSP/GAME/pkgp/EBOOT.PBP` / `ef0:/PSP/GAME/pkgp/EBOOT.PBP`.
 
@@ -287,15 +287,30 @@ skipped. Older PKG layouts without an item-table metadata entry default to
 offset 0.
 
 **First-boot catalog fetch:** if no non-empty `PSP_GAMES.tsv` exists on either
-device at startup, pkgp opens a `FIRST BOOT SETUP` progress screen and fetches
-the official catalog from
+device at startup, pkgp opens a `FIRST BOOT SETUP` progress screen. If APCTL
+is not already online, it opens the PSP's native **Network Connection** dialog
+(`sceUtilityNetconf`, Connect AP action) so you can pick/connect a saved
+infrastructure connection from PSP Network Settings. Once connected, pkgp
+fetches the official catalog from
 `http://nopaystation.com/tsv/PSP_GAMES.tsv` into
 `<device>:/PSP/GAME/pkgp/PSP_GAMES.tsv` (via a `.part` file, size/format
-validation and atomic rename). The PSP must have a Wi-Fi network configured;
-**Circle** skips the download, and a failed fetch offers **Cross Retry** or
-**Circle Skip** with the reason shown. After skipping or a failure, **Triangle**
-retries the catalog fetch on demand. The progress card shows the current phase
-(`Waiting for Wi-Fi...`, `Downloading game list...`) and received bytes.
+validation and atomic rename). Cancel the system network dialog to skip the
+fetch; a failed connection offers **Cross Retry** or **Circle Skip** with the
+reason shown. After skipping or a failure, **Triangle** retries the catalog
+fetch on demand. The progress card shows the current phase
+(`Connect to Wi-Fi...`, `Waiting for Wi-Fi...`, `Downloading game list...`) and
+received bytes.
+
+**Real PSP network prompt:** press **Cross** to queue a new NPS game, start a
+queued retry, retry a failed item, or restore/resume a saved queue when the
+PSP is offline will first open the same system Network Connection dialog. The
+WLAN switch must be on and at least one Infrastructure Mode connection saved in
+PSP Network Settings. Cancelling leaves failed items intact, does not add a new
+item, or leaves a restored queue paused for later (warning toast). Once the
+dialog reports `GotIp`, transfers start and the top bar moves from `Wi-Fi` /
+`Waiting Wi-Fi...` to live `DL %` speed/ETA. pkgp keeps one network-stack
+reference alive for the session so the utility dialog and background queue
+share the same APCTL connection.
 
 **Installed-game scanning:** pkgp detects games already on the console so the
 fetched catalog does not offer them as fresh downloads:
@@ -354,9 +369,12 @@ package is removed, and the library reloads automatically while the UI keeps
 running. Completed rows remain in the queue until launched, removed or cleared, and the
 whole queue survives app restarts through `cache/queue.tsv`.
 
-Wi-Fi uses the PSP's saved network connection through `sceNetApctl`. Only
-`http://` NPS links are supported at present. A queue run also creates the
-`ISO` and cache directories if they do not exist yet.
+Wi-Fi uses the native PSP **Network Connection** prompt (`sceUtilityNetconf`
+Connect AP) backed by saved Infrastructure Mode profiles through
+`sceNetApctl`; direct APCTL reconnect is only a background fallback if the
+link drops after starting. Only `http://` NPS links are supported at present. A
+queue run also creates the `ISO` and cache directories if they do not exist
+yet.
 
 ### Cached game icons
 
@@ -502,7 +520,12 @@ Smoke tests with the release build covered:
   `Details` action opening the full Task failed card, retry re-running the
   failed item, and the exact stage-prefixed error + URL appended to
   `cache/errors.log`.
-- First-boot catalog fetch against the live HTTP NoPayStation endpoint on an
+- Native network connection prompt on fresh memsticks: `sceUtilityNetconf`
+  auto-connected through PPSSPP's HLE APCTL, then first-boot downloaded and
+  validated `PSP_GAMES.tsv` (1821 entries). Pressing Cross to queue an NPS item
+  on another fresh memstick likewise opened the prompt path, connected, and
+  completed the synthetic PKG → ISO download/conversion.
+- First-boot catalog fetch against the live HTTP NoPayStation endpoint on an- First-boot catalog fetch against the live HTTP NoPayStation endpoint on an
   empty memstick: `FIRST BOOT SETUP` progress screen, successful download of
   the ~650 KB `PSP_GAMES.tsv`, validation/rename and automatic library load
   (1821 downloadable entries). Also verified installed-game marking with an
@@ -561,8 +584,8 @@ PPSSPP cannot validate the final ISO mount step yet: when
 VSH), PPSSPP 2.0 routes the passed image path to `sceKernelLoadExec`, which
 tries to parse the ISO as an executable and stops with an HLE failure. The
 launch call chain reaches that point; real ISO launch, real `SystemCtrlForUser`
-imports, real Wi-Fi/APCTL timing and background-thread performance still need
-ARK-4 hardware testing. PPSSPP's HLE HTTP stack implements `sceHttpReadData` by buffering a complete
+imports, real Wi-Fi/APCTL timing, native Netconf/OSK PPGe overlays and
+background-thread performance still need ARK-4 hardware testing. PPSSPP's HLE HTTP stack implements `sceHttpReadData` by buffering a complete
 response and does not deliver bytes incrementally like hardware; the bounded
 Range fallback works around its 64 MiB body limit, but fine-grained streaming
 progress for a single response is best verified on a real PSP.
