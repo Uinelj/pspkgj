@@ -7,7 +7,6 @@ mod app;
 mod font;
 mod http;
 mod icons;
-mod netconf;
 mod osk;
 mod sysio;
 mod systemctrl;

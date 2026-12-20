@@ -19,7 +19,6 @@ use pkgp::region::Region;
 
 use crate::http::{self, HttpClient};
 use crate::icons::{self, IconRequest, IconStore};
-use crate::netconf::{self, NetconfOutcome};
 use crate::osk::{self, OskOutcome};
 use crate::sysio::{self, File};
 use crate::systemctrl;
@@ -641,13 +640,13 @@ fn spawn_queue_manager() -> bool {
     true
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum QueueStart {
     Started,
     Running,
     Empty,
     NoSpace { need: u64, free: u64 },
-    NoNetwork,
+    NoNetwork(String),
     Failed,
 }
 
@@ -689,11 +688,14 @@ fn start_queue_if_idle(screen: &Screen, storage: &'static str, retry_failed: boo
             return QueueStart::NoSpace { need, free };
         }
     }
-    // Prompt with the firmware's Network Connection dialog before starting
-    // background work. This is required on real PSPs when the console is not
-    // already connected via its saved infrastructure profile.
-    if needs_network && !matches!(ensure_network_prompt(screen), Ok(true)) {
-        return QueueStart::NoNetwork;
+    // Prompt for Wi-Fi in-app and connect through APCTL before starting
+    // background work, using the console's saved infrastructure profile.
+    if needs_network {
+        match prompt_wifi_connection(screen) {
+            Ok(true) => {}
+            Ok(false) => return QueueStart::NoNetwork(String::from("Wi-Fi connection canceled")),
+            Err(message) => return QueueStart::NoNetwork(message),
+        }
     }
 
     let result = with_queue(|q| {
@@ -721,7 +723,7 @@ fn start_queue_if_idle(screen: &Screen, storage: &'static str, retry_failed: boo
         q.running = true;
         QueueStart::Started
     });
-    if result == QueueStart::Started && !spawn_queue_manager() {
+    if matches!(result, QueueStart::Started) && !spawn_queue_manager() {
         with_queue(|q| q.running = false);
         return QueueStart::Failed;
     }
@@ -1858,33 +1860,184 @@ fn draw_catalog_error(screen: &Screen, message: &str, frame: u32) {
     let _ = screen.button_hint(x, 222, ui::ButtonIcon::Circle, "Skip", ui::COLOR_TEXT);
 }
 
-/// Ensures the network stack is initialized and prompts with the native PSP
-/// Network Connection dialog when there is no active infrastructure link.
-/// Returns `Ok(true)` when online, `Ok(false)` when the user cancelled and
-/// `Err` for initialization/dialog failures.
-fn ensure_network_prompt(screen: &Screen) -> Result<bool, String> {
+fn draw_wifi_prompt(screen: &Screen, connecting: bool, status: &str, anim_frame: u32) {
+    screen.draw_background(anim_frame as usize % ui::WIDTH, anim_frame);
+    screen.fill_rect_alpha(0, 0, ui::WIDTH, ui::HEIGHT, ui::rgb(2, 8, 18), 90);
+
+    let px = 54;
+    let py = 62;
+    let pw = 372;
+    screen.fill_rounded_rect_alpha(px, py, pw, 144, 9, ui::rgb(6, 15, 32), 232);
+    screen.fill_rounded_rect(px + 16, py + 14, 3, 14, 1, ui::COLOR_ACCENT);
+    screen.text(
+        px + 26,
+        py + 12,
+        "Wi-Fi connection",
+        ui::COLOR_ACCENT,
+        ui::COLOR_BG,
+    );
+    draw_truncated(
+        screen,
+        px + 16,
+        py + 36,
+        "Internet access is needed for this action.",
+        pw - 32,
+        ui::COLOR_TEXT,
+        ui::COLOR_BG,
+    );
+    draw_truncated(
+        screen,
+        px + 16,
+        py + 54,
+        "Use your saved Infrastructure Mode connection.",
+        pw - 32,
+        ui::COLOR_DIM,
+        ui::COLOR_BG,
+    );
+    draw_truncated(
+        screen,
+        px + 16,
+        py + 70,
+        "Make sure the WLAN switch is ON.",
+        pw - 32,
+        ui::COLOR_DIM,
+        ui::COLOR_BG,
+    );
+
+    let status_color = if connecting {
+        ui::pulse_color(ui::COLOR_WARN, ui::rgb(255, 244, 210), anim_frame)
+    } else {
+        ui::COLOR_ACCENT
+    };
+    screen.text(px + 16, py + 94, status, status_color, ui::COLOR_BG);
+
+    let bar_x = px + 16;
+    let bar_y = py + 114;
+    let bar_w = pw - 32;
+    if connecting {
+        let segment = 84usize.min(bar_w);
+        let travel = bar_w.saturating_sub(segment);
+        let pos = if travel > 0 {
+            (anim_frame as usize * 4) % (travel + 1)
+        } else {
+            0
+        };
+        screen.fill_rounded_rect_alpha(bar_x, bar_y, bar_w, 7, 3, ui::rgb(5, 12, 26), 225);
+        screen.fill_rounded_rect_gradient(
+            bar_x + pos,
+            bar_y,
+            segment,
+            7,
+            3,
+            ui::rgb(70, 170, 255),
+            ui::rgb(124, 232, 214),
+        );
+    }
+
+    let gap = 18;
+    if connecting {
+        let cancel_w = screen.button_hint_width("Cancel");
+        let hx = (ui::WIDTH.saturating_sub(cancel_w)) / 2;
+        let _ = screen.button_hint(hx, 222, ui::ButtonIcon::Circle, "Cancel", ui::COLOR_TEXT);
+    } else {
+        let connect_w = screen.button_hint_width("Connect");
+        let cancel_w = screen.button_hint_width("Cancel");
+        let total = connect_w + gap + cancel_w;
+        let mut hx = (ui::WIDTH.saturating_sub(total)) / 2;
+        hx = screen.button_hint(hx, 222, ui::ButtonIcon::Cross, "Connect", ui::COLOR_TEXT) + gap;
+        let _ = screen.button_hint(hx, 222, ui::ButtonIcon::Circle, "Cancel", ui::COLOR_TEXT);
+    }
+}
+
+/// Prompts for confirmation, then starts the PSP's saved infrastructure
+/// connection through APCTL and polls its connection states. This avoids the
+/// system Netconf utility (which needs GE/GU setup) and gives clear in-app
+/// status while the PSP scans/joins/gets an IP.
+fn prompt_wifi_connection(screen: &Screen) -> Result<bool, String> {
     if let Err(err) = http::ensure_network_base() {
         return Err(format!("Network init: {err}"));
     }
     if http::is_online() {
         return Ok(true);
     }
-    screen.prepare_dialog_overlay();
-    match netconf::prompt_connect(screen.displayed_ptr()) {
-        NetconfOutcome::Connected => {
-            for _ in 0..20 {
-                if http::is_online() {
-                    return Ok(true);
-                }
-                unsafe {
-                    sys::sceKernelDelayThread(50_000);
-                }
-            }
-            Err(String::from("Wi-Fi connection did not finish"))
+
+    let mut prev = read_buttons();
+    let mut frame = 0u32;
+    loop {
+        draw_wifi_prompt(screen, false, "Press Cross to connect", frame);
+        screen.present();
+        let now = read_buttons();
+        if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
+            break;
         }
-        NetconfOutcome::Cancelled => Ok(false),
-        NetconfOutcome::Failed(code) => {
-            Err(format!("Network dialog failed (0x{:08X})", code as u32))
+        if just_pressed(now, prev, sys::CtrlButtons::CIRCLE)
+            || just_pressed(now, prev, sys::CtrlButtons::TRIANGLE)
+        {
+            return Ok(false);
+        }
+        prev = now;
+        frame = frame.wrapping_add(1);
+        screen.wait_vblank();
+    }
+
+    let code = unsafe { sys::sceNetApctlConnect(1) };
+    let code = if code < 0 {
+        unsafe { sys::sceNetApctlConnect(0) }
+    } else {
+        code
+    };
+    if code < 0 {
+        return Err(format!("Wi-Fi connect failed (0x{:08X})", code as u32));
+    }
+
+    let start = now_us();
+    let mut last_present = now_us().saturating_sub(100_000);
+    let mut prev = read_buttons();
+    let mut frame = frame.wrapping_add(1);
+    loop {
+        let mut state = sys::ApctlState::Disconnected;
+        let code = unsafe { sys::sceNetApctlGetState(&mut state) };
+        if code < 0 {
+            return Err(format!("Wi-Fi state failed (0x{:08X})", code as u32));
+        }
+        if matches!(state, sys::ApctlState::GotIp) {
+            return Ok(true);
+        }
+        let status = match state {
+            sys::ApctlState::Disconnected => "Starting connection...",
+            sys::ApctlState::Scanning => "Scanning for access point...",
+            sys::ApctlState::Joining => "Connecting to access point...",
+            sys::ApctlState::GettingIp => "Obtaining IP address...",
+            sys::ApctlState::GotIp => "Connected",
+            sys::ApctlState::EapAuth => "Authenticating...",
+            sys::ApctlState::KeyExchange => "Exchanging keys...",
+        };
+        let now = now_us();
+        if now.saturating_sub(last_present) >= 66_000 {
+            draw_wifi_prompt(screen, true, status, frame);
+            screen.present();
+            last_present = now;
+            frame = frame.wrapping_add(1);
+        }
+        let now_buttons = read_buttons();
+        if just_pressed(now_buttons, prev, sys::CtrlButtons::CIRCLE)
+            || just_pressed(now_buttons, prev, sys::CtrlButtons::TRIANGLE)
+        {
+            unsafe {
+                let _ = sys::sceNetApctlDisconnect();
+            }
+            return Ok(false);
+        }
+        prev = now_buttons;
+        let elapsed = unsafe { sys::sceKernelGetSystemTimeWide() }.saturating_sub(start);
+        if elapsed >= 30_000_000 {
+            unsafe {
+                let _ = sys::sceNetApctlDisconnect();
+            }
+            return Err(String::from("Wi-Fi connection timed out"));
+        }
+        unsafe {
+            sys::sceKernelDelayThread(50_000);
         }
     }
 }
@@ -1904,9 +2057,7 @@ fn fetch_catalog(screen: &Screen, device: &'static str) -> CatalogFetch {
         Ok(client) => client,
         Err(err) => return CatalogFetch::Failed(format!("{err}")),
     };
-    draw_catalog_progress(screen, "Connect to Wi-Fi...", 0, 0);
-    screen.present();
-    match ensure_network_prompt(screen) {
+    match prompt_wifi_connection(screen) {
         Ok(true) => {}
         Ok(false) => return CatalogFetch::Skipped,
         Err(message) => return CatalogFetch::Failed(message),
@@ -4223,10 +4374,9 @@ pub fn run() {
                     ),
                     ui::COLOR_WARN,
                 )),
-                QueueStart::NoNetwork => Some((
-                    format!("Queue restored: {restored_queue} item(s) - Wi-Fi required"),
-                    ui::COLOR_WARN,
-                )),
+                QueueStart::NoNetwork(message) => {
+                    Some((format!("Queue restored - {message}"), ui::COLOR_WARN))
+                }
                 _ => Some((
                     format!("Queue restored: {restored_queue} item(s)"),
                     ui::COLOR_ACCENT,
@@ -4274,7 +4424,7 @@ pub fn run() {
 
         if let &State::TaskError(id) = &state {
             if just_pressed(now, prev, sys::CtrlButtons::CROSS) {
-                match ensure_network_prompt(&screen) {
+                match prompt_wifi_connection(&screen) {
                     Ok(true) => {
                         let name = with_queue(|q| {
                             let mut changed_queue = false;
@@ -4323,11 +4473,9 @@ pub fn run() {
                                     ),
                                     ui::COLOR_WARN,
                                 ),
-                                QueueStart::NoNetwork => set_toast(
-                                    &mut toast,
-                                    String::from("Wi-Fi connection required"),
-                                    ui::COLOR_WARN,
-                                ),
+                                QueueStart::NoNetwork(message) => {
+                                    set_toast(&mut toast, message, ui::COLOR_WARN)
+                                }
                                 QueueStart::Empty | QueueStart::Failed => set_toast(
                                     &mut toast,
                                     String::from("Could not start queue worker"),
@@ -4534,7 +4682,7 @@ pub fn run() {
                                         let network = if running {
                                             Ok(true)
                                         } else {
-                                            ensure_network_prompt(&screen)
+                                            prompt_wifi_connection(&screen)
                                         };
                                         match network {
                                             Ok(true) => {
@@ -4816,11 +4964,9 @@ pub fn run() {
                                         ),
                                         ui::COLOR_WARN,
                                     ),
-                                    QueueStart::NoNetwork => set_toast(
-                                        &mut toast,
-                                        String::from("Wi-Fi connection required"),
-                                        ui::COLOR_WARN,
-                                    ),
+                                    QueueStart::NoNetwork(message) => {
+                                        set_toast(&mut toast, message, ui::COLOR_WARN)
+                                    }
                                     QueueStart::Failed => set_toast(
                                         &mut toast,
                                         String::from("Could not start queue worker"),
