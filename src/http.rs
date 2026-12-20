@@ -304,7 +304,7 @@ impl HttpClient {
 
     fn new_with_timeouts(connect_us: u32, send_us: u32, recv_us: u32) -> Result<Self, Error> {
         acquire_network_stack()?;
-        let mut agent = *b"pkgp/0.3.2\0";
+        let mut agent = *b"pkgp/0.3.3\0";
         let template = unsafe { sys::sceHttpCreateTemplate(agent.as_mut_ptr(), 1, 0) };
         if template < 0 {
             release_network_stack();
