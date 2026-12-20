@@ -21,8 +21,8 @@ resumable HTTP Range transfers.
 
 Prebuilt releases are published on the
 [GitHub Releases page](https://github.com/Uinelj/pspkgj/releases). The latest
-release is `v0.3.3`, which provides a ready-to-copy PSP zip package
-(`pkgp-v0.3.3-psp.zip`), the raw `pkgp-v0.3.3.EBOOT.PBP`, and `sha256sums.txt`.
+release is `v0.3.4`, which provides a ready-to-copy PSP zip package
+(`pkgp-v0.3.4-psp.zip`), the raw `pkgp-v0.3.4.EBOOT.PBP`, and `sha256sums.txt`.
 
 Requirements:
 
@@ -41,7 +41,7 @@ Install steps:
    Optionally verify the zip checksum:
 
    ```sh
-   shasum -a 256 pkgp-v0.3.3-psp.zip
+   shasum -a 256 pkgp-v0.3.4-psp.zip
    ```
 
    On Linux use `sha256sum` instead of `shasum -a 256`. The value should match
@@ -53,12 +53,12 @@ Install steps:
 
 3. Install the homebrew into `PSP/GAME/pkgp/`:
 
-   - **Ready-to-push zip:** extract `pkgp-v0.3.3-psp.zip` at the root of the
+   - **Ready-to-push zip:** extract `pkgp-v0.3.4-psp.zip` at the root of the
      Memory Stick (or PSP Go storage). It already contains the correct path
      `PSP/GAME/pkgp/EBOOT.PBP`:
 
      ```sh
-     unzip pkgp-v0.3.3-psp.zip -d /Volumes/PSP
+     unzip pkgp-v0.3.4-psp.zip -d /Volumes/PSP
      ```
 
    - **Raw EBOOT:** create the folder and copy the versioned download renamed
@@ -66,7 +66,7 @@ Install steps:
 
      ```sh
      mkdir -p /Volumes/PSP/PSP/GAME/pkgp
-     cp pkgp-v0.3.3.EBOOT.PBP /Volumes/PSP/PSP/GAME/pkgp/EBOOT.PBP
+     cp pkgp-v0.3.4.EBOOT.PBP /Volumes/PSP/PSP/GAME/pkgp/EBOOT.PBP
      ```
 
    Final locations:
@@ -127,7 +127,7 @@ show the same warnings with this toolchain.
 
 ### Releases and CI
 
-Pushing a version tag matching `v*` (for example `v0.3.3`) triggers the
+Pushing a version tag matching `v*` (for example `v0.3.4`) triggers the
 `Build and Release PSP Homebrew` GitHub Actions workflow. It installs Rust
 nightly with `rust-src` plus `cargo-psp 0.2.10`, runs `cargo host-test`,
 builds the release EBOOT with `cargo psp --release`, uploads a workflow
@@ -138,7 +138,7 @@ artifact, and creates the matching GitHub Release with:
 - `pkgp-<tag>.EBOOT.PBP` — raw release EBOOT
 - `sha256sums.txt` — checksums for both downloads
 
-The current tagged release is `v0.3.3`. Extract the zip at the root of the
+The current tagged release is `v0.3.4`. Extract the zip at the root of the
 Memory Stick (or PSP Go storage), or copy the raw EBOOT to
 `ms0:/PSP/GAME/pkgp/EBOOT.PBP` / `ef0:/PSP/GAME/pkgp/EBOOT.PBP`.
 
@@ -368,6 +368,14 @@ finishes, the temporary ISO is renamed atomically into place, the completed
 package is removed, and the library reloads automatically while the UI keeps
 running. Completed rows remain in the queue until launched, removed or cleared, and the
 whole queue survives app restarts through `cache/queue.tsv`.
+
+**Download speed tips:** pkgp reads 64 KiB at a time, coalesces writes to the Memory Stick, gives the queue manager higher CPU priority than extraction, and raises the CPU/bus clock to 333/166 MHz while running. Real PSP Wi-Fi is 802.11b, so realistic peak throughput is roughly 450–600 KB/s (not MB/s). If transfers are much slower:
+
+- In PSP **Settings → Power Save Settings**, set **WLAN Power Save** to **Off** (often ~15% faster) and **Auto Sleep** to **Off** during large downloads.
+- Keep the PSP close to the access point; use a router channel with little interference (1, 6 or 11) and leave 802.11b compatibility enabled.
+- If another title is extracting while downloading, extraction is deprioritized in v0.3.4 but still shares Memory Stick bandwidth; letting it finish before queuing the next title can help.
+
+The download screen reports actual `K/s`/`MB/s` received.
 
 Wi-Fi uses the native PSP **Network Connection** wizard (`sceUtilityNetconf`
 Connect AP) backed by saved Infrastructure Mode profiles through

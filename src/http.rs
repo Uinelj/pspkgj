@@ -17,7 +17,7 @@ use pkgp::download::{self, ResumePlan};
 
 use crate::sysio::{self, File};
 
-const CHUNK_SIZE: usize = 32 * 1024;
+const CHUNK_SIZE: usize = 64 * 1024;
 // PPSSPP's sceHttp HLE buffers a whole response in memory and refuses bodies
 // over 64 MiB. If a large open-ended transfer comes back empty, retry it as
 // bounded Range requests (each well under that cap). Real PSP hardware keeps
@@ -304,7 +304,7 @@ impl HttpClient {
 
     fn new_with_timeouts(connect_us: u32, send_us: u32, recv_us: u32) -> Result<Self, Error> {
         acquire_network_stack()?;
-        let mut agent = *b"pkgp/0.3.3\0";
+        let mut agent = *b"pkgp/0.3.4\0";
         let template = unsafe { sys::sceHttpCreateTemplate(agent.as_mut_ptr(), 1, 0) };
         if template < 0 {
             release_network_stack();
@@ -516,6 +516,7 @@ impl HttpClient {
         };
 
         let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut pending = 0usize;
         let mut received = start_offset;
         loop {
             if should_cancel() {
@@ -524,8 +525,13 @@ impl HttpClient {
                 }
                 return Err(Error::Canceled);
             }
+            let space = CHUNK_SIZE - pending;
             let read = unsafe {
-                sys::sceHttpReadData(request, buf.as_mut_ptr() as *mut c_void, CHUNK_SIZE as u32)
+                sys::sceHttpReadData(
+                    request,
+                    buf.as_mut_ptr().add(pending) as *mut c_void,
+                    space as u32,
+                )
             };
             if read < 0 {
                 return Err(Error::Read(read));
@@ -543,16 +549,23 @@ impl HttpClient {
                     actual: next,
                 });
             }
-            if !file.write_all(&buf[..read]) {
-                return Err(Error::Io);
-            }
+            pending += read;
             received = next;
+            if pending == CHUNK_SIZE {
+                if !file.write_all(&buf[..pending]) {
+                    return Err(Error::Io);
+                }
+                pending = 0;
+            }
             if !on_progress(received, expected_size) {
                 unsafe {
                     sys::sceHttpAbortRequest(request);
                 }
                 return Err(Error::Canceled);
             }
+        }
+        if pending > 0 && !file.write_all(&buf[..pending]) {
+            return Err(Error::Io);
         }
 
         drop(file);

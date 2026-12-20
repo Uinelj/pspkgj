@@ -236,7 +236,7 @@ impl ExtractWorker {
             sys::sceKernelCreateThread(
                 b"pkgp_extract\0".as_ptr(),
                 extract_entry,
-                32,
+                40,
                 0x20000,
                 sys::ThreadAttributes::USER | sys::ThreadAttributes::VFPU,
                 ptr::null_mut(),

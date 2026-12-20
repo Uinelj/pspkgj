@@ -622,7 +622,7 @@ fn spawn_queue_manager() -> bool {
         sys::sceKernelCreateThread(
             b"pkgp_queue\0".as_ptr(),
             queue_manager_entry,
-            32,
+            24,
             0x20000,
             sys::ThreadAttributes::USER | sys::ThreadAttributes::VFPU,
             ptr::null_mut(),
@@ -4160,6 +4160,13 @@ pub fn run() {
     unsafe {
         sys::sceCtrlSetSamplingCycle(0);
         sys::sceCtrlSetSamplingMode(sys::CtrlMode::Analog);
+        // Use the higher PSP CPU/bus clock while pkgp is active: network
+        // draining, extraction and the 30/12 fps framebuffer benefit, and
+        // firmware restores the default clock when returning to the XMB.
+        let cpu_mhz = sys::scePowerGetCpuClockFrequencyInt();
+        if cpu_mhz > 0 && cpu_mhz < 333 {
+            let _ = sys::scePowerSetClockFrequency(333, 333, 166);
+        }
     }
     init_queue_sync();
 
@@ -4909,7 +4916,7 @@ pub fn run() {
             false
         };
         let paced_animation =
-            animating && (!queue_running_now || time.saturating_sub(last_present_us) >= 33_000);
+            animating && (!queue_running_now || time.saturating_sub(last_present_us) >= 80_000);
         let did_draw = redraw || paced_animation;
         if did_draw {
             match &state {
